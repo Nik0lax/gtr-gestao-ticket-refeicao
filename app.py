@@ -896,6 +896,8 @@ def init_escalas():
     """)
     cur.execute("ALTER TABLE colaboradores ADD COLUMN IF NOT EXISTS escala_id INT DEFAULT NULL "
                 "COMMENT 'Escala de trabalho; NULL = regra antiga (coluna tipo)'")
+    cur.execute("ALTER TABLE escalas ADD COLUMN IF NOT EXISTS bloqueia_emissao TINYINT(1) NOT NULL DEFAULT 0 "
+                "COMMENT '1 = não emite senha no refeitório em nenhum caso (nem Escala Extra nem plantão declarado)' AFTER max_dia")
     cur.execute("SELECT COUNT(*) FROM escalas")
     if cur.fetchone()[0] == 0:
         for nome, c, a, j in _ESCALAS_PADRAO:
@@ -909,12 +911,12 @@ def listar_escalas(com_contagem=False):
     init_escalas()
     cur = mysql.connection.cursor()
     cur.execute("""SELECT e.id, e.nome, e.cafe, e.almoco, e.janta, e.max_dia,
-                          (SELECT COUNT(*) FROM colaboradores c WHERE c.escala_id = e.id)
+                          (SELECT COUNT(*) FROM colaboradores c WHERE c.escala_id = e.id), e.bloqueia_emissao
                    FROM escalas e ORDER BY e.nome""")
     lista = []
     for r in cur.fetchall():
         e = {'id': r[0], 'nome': r[1], 'cafe': r[2], 'almoco': r[3], 'janta': r[4], 'max_dia': r[5],
-             'colaboradores': r[6]}
+             'colaboradores': r[6], 'bloqueia_emissao': bool(r[7])}
         e['soma'] = e['cafe'] + e['almoco'] + e['janta']
         e['limite_dia'] = min(e['max_dia'], e['soma']) if e['max_dia'] is not None else e['soma']
         e['resumo'] = ', '.join((REFEICAO_NOME[k] if e[k] == 1 else f"{e[k]}× {REFEICAO_NOME[k]}")
@@ -989,10 +991,13 @@ def checar_direito_refeicao(cur, cpf, escala_id, limite_antigo, refeicao, declar
         if len(emitidas) >= (limite_antigo or 1):
             return "Você atingiu o limite diário de emissões."
         return None
-    cur.execute("SELECT nome, cafe, almoco, janta, max_dia FROM escalas WHERE id=%s", (escala_id,))
+    cur.execute("SELECT nome, cafe, almoco, janta, max_dia, bloqueia_emissao FROM escalas WHERE id=%s", (escala_id,))
     e = cur.fetchone()
     if not e:
         return "Sua escala de trabalho não foi encontrada. Procure o administrador."
+    if e[5]:
+        # escala bloqueada: não emite em nenhum caso (sem pergunta de plantão extra, ignora a Escala Extra)
+        return f"A escala {e[0]} não permite emissão de senha no refeitório. Em caso de dúvida, procure o seu gestor."
     nome, qtd = e[0], {'cafe': e[1], 'almoco': e[2], 'janta': e[3]}
     # Escala Extra (plantão): o gestor libera para o dia uma refeição que a escala não dá
     padrao = dict(qtd)
@@ -1192,6 +1197,7 @@ def _ler_escala_form(prefixo=''):
             raise ValueError
     except ValueError:
         return None, "Quantidades inválidas."
+    dados['bloqueia_emissao'] = 1 if request.form.get(prefixo + 'bloqueia_emissao') == '1' else 0
     return dados, None
 
 
@@ -1208,8 +1214,8 @@ def escalas():
             return redirect(url_for('escalas'))
         cur = mysql.connection.cursor()
         try:
-            cur.execute("INSERT INTO escalas (nome, cafe, almoco, janta, max_dia) VALUES (%s,%s,%s,%s,%s)",
-                        (dados['nome'], dados['cafe'], dados['almoco'], dados['janta'], dados['max_dia']))
+            cur.execute("INSERT INTO escalas (nome, cafe, almoco, janta, max_dia, bloqueia_emissao) VALUES (%s,%s,%s,%s,%s,%s)",
+                        (dados['nome'], dados['cafe'], dados['almoco'], dados['janta'], dados['max_dia'], dados['bloqueia_emissao']))
             mysql.connection.commit()
             logger.info(f"{usuario_logado} cadastrou a escala {dados['nome']}.")
             flash(f"Escala \"{dados['nome']}\" cadastrada.", "success")
@@ -1272,8 +1278,9 @@ def escala_editar(escala_id):
         return redirect(url_for('escalas', editar=escala_id))
     cur = mysql.connection.cursor()
     try:
-        cur.execute("UPDATE escalas SET nome=%s, cafe=%s, almoco=%s, janta=%s, max_dia=%s WHERE id=%s",
-                    (dados['nome'], dados['cafe'], dados['almoco'], dados['janta'], dados['max_dia'], escala_id))
+        cur.execute("UPDATE escalas SET nome=%s, cafe=%s, almoco=%s, janta=%s, max_dia=%s, bloqueia_emissao=%s WHERE id=%s",
+                    (dados['nome'], dados['cafe'], dados['almoco'], dados['janta'], dados['max_dia'],
+                     dados['bloqueia_emissao'], escala_id))
         mysql.connection.commit()
         logger.info(f"{get_usuario_logado()} alterou a escala {escala_id} ({dados['nome']}).")
         flash(f"Escala \"{dados['nome']}\" atualizada. A regra nova vale nas próximas emissões.", "success")
@@ -5504,13 +5511,14 @@ def dispensa_relatorio():
 
 def _colaboradores_para_extra(cur):
     """Colaboradores com escala e as refeições que a escala NÃO dá (as únicas que a Escala Extra libera)."""
-    cur.execute("""SELECT c.id, c.nome, c.cpf, c.departamento, e.nome, e.cafe, e.almoco, e.janta
+    cur.execute("""SELECT c.id, c.nome, c.cpf, c.departamento, e.nome, e.cafe, e.almoco, e.janta, e.bloqueia_emissao
                    FROM colaboradores c JOIN escalas e ON e.id = c.escala_id ORDER BY c.nome""")
     out = []
-    for cid, nome, cpf, dep, esc, cafe, alm, jan in cur.fetchall():
+    for cid, nome, cpf, dep, esc, cafe, alm, jan, bloq in cur.fetchall():
         padrao = {'cafe': cafe, 'almoco': alm, 'janta': jan}
         out.append({'id': cid, 'nome': nome, 'cpf': cpf_formatado(cpf), 'departamento': dep or '', 'escala': esc,
-                    'liberaveis': [k for k, _, _ in REFEICOES_COLAB if not padrao[k]]})
+                    'bloqueada': bool(bloq),     # escala sem emissão no refeitório: nada é liberável
+                    'liberaveis': [] if bloq else [k for k, _, _ in REFEICOES_COLAB if not padrao[k]]})
     return out
 
 
@@ -5567,6 +5575,9 @@ def escala_extra():
                 c = colabs.get(cid)
                 if not c:
                     recusados.append(f"colaborador #{cid} sem escala ou não encontrado")
+                    continue
+                if c['bloqueada']:
+                    recusados.append(f"{c['nome']}: a escala {c['escala']} não permite emissão de senha")
                     continue
                 if ref not in c['liberaveis']:
                     recusados.append(f"{c['nome']}: a escala já dá {REFEICAO_NOME[ref].lower()}")

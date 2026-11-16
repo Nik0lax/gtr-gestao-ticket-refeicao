@@ -672,6 +672,12 @@
                 <input type="number" id="esc-max" name="max_dia" min="0" max="{{ qtd_max * 3 }}"
                        value="{{ ed.max_dia if ed and ed.max_dia is not none else '' }}" placeholder="Soma das refeições">
               </div>
+              <label class="esc-bloqueio" style="grid-column:1 / -1;">
+                <input type="checkbox" name="bloqueia_emissao" value="1" {% if ed and ed.bloqueia_emissao %}checked{% endif %}>
+                <span><strong><i class="fas fa-ban"></i> Bloquear emissão de senha no refeitório</strong>
+                  <small>Os colaboradores desta escala não emitem senha em nenhum caso: nem pela escala, nem com liberação do gestor
+                    (Escala Extra), nem declarando plantão extra no totem.</small></span>
+              </label>
               <div class="form-actions">
                 {% if ed %}<a href="{{ url_for('escalas') }}" class="btn-cancelar" style="text-decoration:none;">Cancelar</a>{% endif %}
                 <button type="submit" id="btn-enviar"><i class="fas fa-save"></i> {{ 'Salvar alterações' if ed else 'Cadastrar escala' }}</button>
@@ -709,7 +715,7 @@
               <tbody>
                 {% for e in escalas %}
                 <tr {% if ed and ed.id == e.id %}class="is-editando"{% endif %}>
-                  <td><strong>{{ e.nome }}</strong><span class="esc-resumo">{{ e.resumo }}</span></td>
+                  <td><strong>{{ e.nome }}</strong>{% if e.bloqueia_emissao %}<span class="esc-bloq-tag" title="Não emite senha no refeitório em nenhum caso"><i class="fas fa-ban"></i> Emissão bloqueada</span>{% endif %}<span class="esc-resumo">{{ e.resumo }}</span></td>
                   {% for k in ['cafe', 'almoco', 'janta'] %}
                     <td class="t-c">{% if e[k] %}<span class="esc-pill is-sim"><i class="fas fa-check"></i> {{ e[k] }}× ao dia</span>{% else %}<span class="esc-pill is-nao">Sem direito</span>{% endif %}</td>
                   {% endfor %}
@@ -3199,6 +3205,7 @@
               var linhas = achados.slice(0, MAX).map(function (c) {
                 var cel = REF.map(function (r) {
                   var k = c.id + ':' + r[0];
+                  if (c.bloqueada) return '<td class="ee-col-ref"><span class="ee-tag is-bloq" title="A escala deste colaborador não permite emissão de senha"><i class="fas fa-ban"></i> bloqueada</span></td>';
                   if (c.liberaveis.indexOf(r[0]) === -1) return '<td class="ee-col-ref"><span class="ee-tag" title="A escala já dá esta refeição">na escala</span></td>';
                   return '<td class="ee-col-ref"><label class="ee-marca"><input type="checkbox" data-k="' + k + '"' + (sel[k] ? ' checked' : '') +
                          ' aria-label="Liberar ' + esc(r[1].toLowerCase()) + ' para ' + esc(c.nome) + '"><span></span></label></td>';

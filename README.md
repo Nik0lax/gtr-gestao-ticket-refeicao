@@ -112,6 +112,7 @@ Para colaboradores de plantão extra que precisam de uma refeição que a escala
 - **Planejado (Refeitório › Escala Extra):** o gestor escolhe um ou mais dias na agenda da semana (de hoje até 30 dias à frente; o dia é o da **refeição** — o café depois do plantão noturno fica no dia seguinte), busca o colaborador e marca só as refeições que a escala dele não dá. Observação obrigatória. Cada gestor vê e exclui só o que lançou (o Administrador vê tudo); liberação de data passada ou já usada não pode ser excluída. No totem, a senha sai com "Refeição extra (plantão) liberada por Fulano".
 - **Última hora (no totem):** sem liberação do gestor, o totem pergunta ao colaborador se ele está de plantão extra, com aviso de que declarar sem aprovação pode gerar advertência administrativa. Se ele confirma (caixa de ciência), a senha sai e a declaração fica registrada com o texto exato do aviso. Uma por refeição/dia; a pergunta fecha sozinha em 60 s.
 - **Relatórios:** *Escala extra* (liberadas, usadas, custo, por gestor que aprovou, departamento, colaborador e dia) e *Plantão extra declarado* (quem declarou sem passar pelo gestor, reincidência por colaborador e se foi aprovado depois).
+- **Escala com emissão bloqueada:** em Cadastro › Escalas de trabalho, a opção "Bloquear emissão de senha no refeitório" faz os colaboradores daquela escala não emitirem senha em nenhum caso — nem pela escala, nem com Escala Extra, nem declarando plantão extra.
 
 ## Emissão de senhas (refeitório)
 
