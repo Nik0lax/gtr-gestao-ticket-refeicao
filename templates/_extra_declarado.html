@@ -1,0 +1,43 @@
+{# Pergunta do plantão extra (extra de última hora): o colaborador tentou uma refeição que a escala não dá
+   e não há liberação do gestor. Incluído nos totens desktop e tablet. #}
+{% set p = extra_pendente %}
+{% set rota = 'senha_colaborador_cardapio' if tipo_senha == 'colaborador_cardapio' else 'senha_colaborador' %}
+{% set q = {'modo': 'tablet'} if tablet else {} %}
+<div class="ex-overlay" id="ex-overlay" role="dialog" aria-modal="true" aria-labelledby="ex-titulo">
+  <div class="ex-popup">
+    <span class="ex-icone"><i class="fas fa-user-clock"></i></span>
+    <h2 id="ex-titulo">O {{ p.refeicao_nome | lower }} não está na sua escala</h2>
+    <p class="ex-quem"><strong>{{ p.nome }}</strong>{% if p.escala %} · escala {{ p.escala }}{% endif %}</p>
+    <p class="ex-pergunta">Você está fazendo <b>plantão extra</b> hoje?</p>
+    <div class="ex-aviso"><i class="fas fa-triangle-exclamation"></i>
+      <span><b>Atenção:</b> a senha só pode ser emitida se você estiver de plantão extra. Este registro fica gravado com seu nome,
+        data e hora e será conferido pela gestão. <b>Declarar plantão extra sem a aprovação do seu gestor ou da diretoria pode gerar
+        advertência administrativa.</b></span></div>
+    <form method="post" action="{{ url_for(rota, **q) }}" id="ex-form">
+      <input type="hidden" name="cpf" value="{{ p.cpf }}">
+      <input type="hidden" name="declarar_extra" value="1">
+      {% if p.cardapio_id %}<input type="hidden" name="cardapio_id" value="{{ p.cardapio_id }}">{% endif %}
+      <label class="ex-ciente">
+        <input type="checkbox" name="ciente" value="1" id="ex-ciente">
+        <span>{{ extra_aviso }}</span>
+      </label>
+      <div class="ex-botoes">
+        <button type="submit" class="ex-btn ex-btn-nao" form="ex-cancelar"><i class="fas fa-xmark"></i> Não estou de plantão extra</button>
+        <button type="submit" class="ex-btn ex-btn-sim" id="ex-sim" disabled><i class="fas fa-check"></i> Confirmo e quero a senha</button>
+      </div>
+    </form>
+    <form method="post" action="{{ url_for('senha_extra_cancelar', **q) }}" id="ex-cancelar"></form>
+    <p class="ex-tempo">Esta pergunta fecha sozinha em <b id="ex-seg">60</b> s.</p>
+  </div>
+</div>
+<script>
+  (function () {
+    var cb = document.getElementById('ex-ciente'), sim = document.getElementById('ex-sim'), seg = 60;
+    cb.addEventListener('change', function () { sim.disabled = !cb.checked; });
+    document.getElementById('ex-form').addEventListener('submit', function () { sim.disabled = true; });   // clique duplo
+    var t = setInterval(function () {
+      seg--; document.getElementById('ex-seg').textContent = seg;
+      if (seg <= 0) { clearInterval(t); document.getElementById('ex-cancelar').submit(); }
+    }, 1000);
+  })();
+</script>

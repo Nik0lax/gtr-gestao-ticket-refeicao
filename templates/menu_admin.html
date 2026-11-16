@@ -15,7 +15,8 @@
   {% set cad_modules  = ['cadastro','cadastro_usuario','perfis','perfil_form','departamentos','grupos','escalas'] %}
   {% set card_modules = ['cardapio_semana','cardapio_montar','cardapio_pratos'] %}
   {% set disp_modules = ['dispensa_pacientes','dispensa_acompanhamento','dispensa_importar','dispensa_tipos','dispensa_fechamento','dispensa_etiquetas'] %}
-  {% set rel_modules  = ['relatorio_totalEmissao','relatorio_emissaoDiaria','relatorio_totalVisitantes','relatorio_totalDepartamento','relatorio_cardapio','relatorio_snd','dispensa_relatorio','dispensa_avarias_relatorio','relatorio_faturamento'] %}
+  {% set rel_modules  = ['relatorio_totalEmissao','relatorio_emissaoDiaria','relatorio_totalVisitantes','relatorio_totalDepartamento','relatorio_cardapio','relatorio_snd','dispensa_relatorio','dispensa_avarias_relatorio','relatorio_escala_extra','relatorio_extra_declarado','relatorio_faturamento'] %}
+  {% set ref_modules  = ['escala_extra'] %}
   {% set cfg_modules  = ['config_localizacoes','config_emissao_senha','config_custos_refeicao','config_turnos','config_limite_visitantes'] %}
   {# itens do menu: (módulo de permissão, endpoint, ícone, rótulo, módulo da tela) #}
   {% set menu_cad = [('colaboradores','cadastro','fa-user-plus','Colaboradores','cadastro'),
@@ -27,6 +28,7 @@
   {% set menu_card = [('cardapio','cardapio_admin','fa-calendar-week','Planejamento da semana','cardapio_semana'),
                       ('cardapio','cardapio_montar','fa-utensils','Montar cardápio de hoje','cardapio_montar'),
                       ('cardapio_pratos','cardapio_pratos','fa-book-open','Catálogo de pratos','cardapio_pratos')] %}
+  {% set menu_ref = [('escala_extra','escala_extra','fa-user-clock','Escala Extra','escala_extra')] %}
   {% set menu_disp = [('dispensa_importar','dispensa_importar','fa-file-import','Importar prescrições','dispensa_importar'),
                       ('dispensa_pacientes','dispensa_pacientes','fa-bed-pulse','Pacientes do dia','dispensa_pacientes'),
                       ('dispensa_etiquetas','dispensa_etiquetas','fa-qrcode','Etiquetas QR do leito','dispensa_etiquetas'),
@@ -41,6 +43,8 @@
                      ('rel_snd','relatorio_snd','fa-hand-holding-dollar','Financeiro SND'),
                      ('rel_dispensa','dispensa_relatorio','fa-hospital-user','Financeiro Dispensa'),
                      ('rel_avarias','dispensa_avarias_relatorio','fa-triangle-exclamation','Avarias da dispensa'),
+                     ('rel_escala_extra','relatorio_escala_extra','fa-user-clock','Escala extra'),
+                     ('rel_extra_declarado','relatorio_extra_declarado','fa-user-shield','Plantão extra declarado'),
                      ('rel_faturamento','relatorio_faturamento','fa-file-invoice-dollar','Faturamento')] %}
   {# Parâmetros: configurações do dia a dia, liberadas por perfil #}
   {% set menu_cfg = [('cfg_localizacoes','config_localizacoes','fa-location-dot','Localizações','config_localizacoes'),
@@ -145,6 +149,7 @@
       {{ grupo_menu('Cadastro', 'fa-folder-open', menu_cad, module in cad_modules, module if module != 'perfil_form' else 'perfis') }}
       {% set extra_card %}{% if pode('cardapio') %}<a href="{{ url_for('cardapio_publico') }}" target="_blank"><i class="fas fa-arrow-up-right-from-square"></i> Ver página pública</a>{% endif %}{% endset %}
       {{ grupo_menu('Cardápio', 'fa-bowl-food', menu_card, module in card_modules, module, extra_card) }}
+      {{ grupo_menu('Refeitório', 'fa-plate-wheat', menu_ref, module in ref_modules, module) }}
       {{ grupo_menu('Dispensa Refeição', 'fa-hospital-user', menu_disp, module in disp_modules, module) }}
       {{ grupo_menu('Relatórios', 'fa-chart-simple', menu_rel, modulo in rel_modules, modulo) }}
       {{ grupo_menu('Parâmetros', 'fa-sliders', menu_cfg, module in cfg_modules, module, '', True) }}
@@ -189,7 +194,7 @@
         'cardapio_pratos': ('Cardápio', 'Catálogo de pratos'),
         'dispensa_pacientes': ('Dispensa Refeição', 'Pacientes do dia'), 'dispensa_acompanhamento': ('Dispensa Refeição', 'Acompanhamento da entrega'), 'dispensa_importar': ('Dispensa Refeição', 'Importar prescrições'),
         'dispensa_tipos': ('Dispensa Refeição', 'Tipos de refeição'), 'dispensa_etiquetas': ('Dispensa Refeição', 'Etiquetas QR do leito'),
-        'dispensa_relatorio': ('Relatórios', 'Financeiro Dispensa'), 'dispensa_avarias_relatorio': ('Relatórios', 'Avarias da dispensa'), 'relatorio_faturamento': ('Relatórios', 'Faturamento'), 'dispensa_fechamento': ('Dispensa Refeição', 'Fechamento de período'),
+        'dispensa_relatorio': ('Relatórios', 'Financeiro Dispensa'), 'dispensa_avarias_relatorio': ('Relatórios', 'Avarias da dispensa'), 'relatorio_escala_extra': ('Relatórios', 'Escala extra'), 'relatorio_extra_declarado': ('Relatórios', 'Plantão extra declarado'), 'escala_extra': ('Refeitório', 'Escala Extra'), 'relatorio_faturamento': ('Relatórios', 'Faturamento'), 'dispensa_fechamento': ('Dispensa Refeição', 'Fechamento de período'),
         'relatorio_totalEmissao': ('Relatórios', 'Total de senhas'), 'relatorio_emissaoDiaria': ('Relatórios', 'Lista de senhas emitidas'),
         'relatorio_totalVisitantes': ('Relatórios', 'Total de visitantes'), 'relatorio_totalDepartamento': ('Relatórios', 'Por departamento'),
         'relatorio_cardapio': ('Relatórios', 'Emissões com cardápio'), 'relatorio_snd': ('Relatórios', 'Financeiro SND'),
@@ -3051,6 +3056,280 @@
         </script>
 
       <!-- DISPENSA — RELATÓRIO FINANCEIRO -->
+      {% elif module == 'escala_extra' %}
+        {% with messages = get_flashed_messages(with_categories=true) %}
+          {% if messages %}<div class="flash-container" id="flash-container">
+            {% for category, message in messages %}<div class="flash-message {{ category }}">{{ message }}</div>{% endfor %}
+          </div>{% endif %}
+        {% endwith %}
+        <form method="POST" action="{{ url_for('escala_extra') }}" id="ee-form">
+
+        <!-- 1. Agenda da semana -->
+        <div class="card-box ee-bloco">
+          <div class="dp-head">
+            <h3><span class="ee-passo">1</span> Escolha os dias</h3>
+            <div class="ee-semana-nav">
+              <a href="{{ url_for('escala_extra', semana=semana_ant) }}" class="cd-nav-btn" title="Semana anterior"><i class="fas fa-chevron-left"></i></a>
+              <strong>{{ semana_ini.strftime('%d/%m') }} a {{ semana_fim.strftime('%d/%m/%Y') }}</strong>
+              <a href="{{ url_for('escala_extra', semana=semana_prox) }}" class="cd-nav-btn" title="Próxima semana"><i class="fas fa-chevron-right"></i></a>
+              {% if semana_ini.isoformat() != semana_atual %}<a href="{{ url_for('escala_extra') }}" class="ee-hoje">Esta semana</a>{% endif %}
+            </div>
+          </div>
+          <div class="ee-agenda" role="group" aria-label="Dias da semana">
+            {% for d in agenda %}
+              <label class="ee-dia {% if not d.liberavel %}is-off{% endif %} {% if d.hoje %}is-hoje{% endif %}"
+                     {% if not d.liberavel %}title="Só é possível lançar de hoje até {{ limite.strftime('%d/%m/%Y') }}"{% endif %}>
+                <input type="checkbox" name="dias" value="{{ d.iso }}" {% if not d.liberavel or not pode_lancar %}disabled{% endif %}>
+                <span class="ee-dia-sem">{{ d.dia_semana[:3] }}{% if d.hoje %} · hoje{% endif %}</span>
+                <strong class="ee-dia-num">{{ d.data.strftime('%d/%m') }}</strong>
+                <span class="ee-dia-qtd" {% if not ver_todos %}title="Liberadas por você neste dia"{% endif %}>{% if d.qtd %}{{ d.qtd }} liberada{{ 's' if d.qtd > 1 }}{% if d.usadas %} · {{ d.usadas }} usada{{ 's' if d.usadas > 1 }}{% endif %}{% else %}&nbsp;{% endif %}</span>
+                <i class="fas fa-check ee-dia-ok"></i>
+              </label>
+            {% endfor %}
+          </div>
+          <p class="ee-ajuda"><i class="fas fa-circle-info"></i> Clique em um ou mais dias. O dia é o da <b>refeição</b>: o café depois do plantão noturno fica no dia seguinte.
+            Lançamentos de hoje até {{ limite.strftime('%d/%m/%Y') }}.</p>
+        </div>
+
+        <!-- 2. Colaborador e refeição -->
+        {% if pode_lancar %}
+          <div class="card-box ee-bloco">
+            <div class="dp-head"><h3><span class="ee-passo">2</span> Busque o colaborador e marque a refeição</h3>
+              <small class="dz-muted">Só aparecem para marcar as refeições que a escala do colaborador não dá.</small></div>
+            <div class="ee-filtros">
+              <label class="ee-busca"><i class="fas fa-magnifying-glass"></i><input type="search" id="ee-busca" placeholder="Digite o nome ou o CPF (mín. 3 letras ou números)" autocomplete="off" aria-label="Buscar colaborador por nome ou CPF"></label>
+              <select id="ee-dep" aria-label="Filtrar por departamento"><option value="">Todos os departamentos</option>
+                {% for d in departamentos %}<option value="{{ d }}">{{ d }}</option>{% endfor %}</select>
+            </div>
+            <div id="ee-resultados" class="ee-resultados"><p class="ee-vazio"><i class="fas fa-magnifying-glass"></i> Busque pelo nome ou CPF, ou escolha um departamento, para ver os colaboradores.</p></div>
+
+            <div class="ee-selecao" id="ee-selecao" hidden>
+              <div class="ee-sel-topo">
+                <strong><i class="fas fa-list-check"></i> Vai liberar</strong>
+                <span class="ee-sel-dias" id="ee-sel-dias"></span>
+              </div>
+              <div class="ee-sel-grid" id="ee-chips"></div>
+            </div>
+            <div id="ee-inputs"></div>
+            <div class="ee-obs-box">
+              <label for="ee-obs"><i class="fas fa-pen"></i> Observação <b>(obrigatória)</b></label>
+              <input type="text" name="observacao" id="ee-obs" maxlength="255" minlength="{{ obs_min }}" required
+                     placeholder="Por que o colaborador está de plantão extra? Ex.: cobrindo falta na UTI adulto">
+            </div>
+            <div class="ee-rodape">
+              <button type="submit" id="btn-enviar" disabled><i class="fas fa-check"></i> <span id="ee-resumo">Escolha os dias e a refeição</span></button>
+            </div>
+          </div>
+        {% else %}
+          <div class="card-box note-box is-info"><p class="dz-muted" style="margin:0;">
+            {% if not pode('escala_extra', 'incluir') %}Seu perfil pode consultar, mas não liberar refeições extras.
+            {% else %}Nenhum dia desta semana aceita lançamentos (de hoje até {{ limite.strftime('%d/%m/%Y') }}). Use as setas para ir a outra semana.{% endif %}</p></div>
+        {% endif %}
+        </form>
+
+        <!-- Liberações da semana -->
+        <div class="card-box">
+          <div class="dp-head"><h3><i class="fas fa-calendar-check"></i> {% if ver_todos %}Liberadas na semana · todos os gestores{% else %}Liberadas por você na semana{% endif %} ({{ lancados | length }})</h3>
+            {% if not ver_todos %}<small class="dz-muted">Você vê e pode excluir só as liberações que lançou.</small>{% endif %}</div>
+          {% if lancados %}
+            <div class="ee-tabela-wrap is-auto">
+              <table class="ee-tabela">
+                <thead><tr><th>Dia</th><th>Colaborador</th><th>Departamento</th><th>Refeição extra</th><th>Aprovado por</th><th>Situação</th><th>Observação</th>{% if pode('escala_extra', 'excluir') %}<th></th>{% endif %}</tr></thead>
+                <tbody>
+                  {% for x in lancados %}
+                    <tr>
+                      <td><strong>{{ x.data.strftime('%d/%m') }}</strong><small>{{ ['Seg','Ter','Qua','Qui','Sex','Sáb','Dom'][x.data.weekday()] }}</small></td>
+                      <td><strong>{{ x.nome }}</strong><small>{{ x.cpf }} · {{ x.escala }}</small></td>
+                      <td>{{ x.departamento or '—' }}</td>
+                      <td>{{ x.refeicao_nome }}</td>
+                      <td>{{ x.lancado_por }}<small>{{ x.lancado_em.strftime('%d/%m %H:%M') if x.lancado_em }}</small></td>
+                      <td>{% if x.usada %}<span class="ee-tag is-ok"><i class="fas fa-circle-check"></i> Usada às {{ x.usado_em.strftime('%H:%M') if x.usado_em }}{% if x.senha %} · senha {{ '%03d' % x.senha }}{% endif %}</span>
+                          {% else %}<span class="ee-tag is-pend"><i class="fas fa-hourglass-half"></i> Não usada</span>{% endif %}</td>
+                      <td><small>{{ x.observacao or '—' }}</small></td>
+                      {% if pode('escala_extra', 'excluir') %}<td>
+                        {% if not x.usada and (ver_todos or x.data.isoformat() >= hoje_iso) %}<form method="POST" action="{{ url_for('escala_extra_excluir', extra_id=x.id) }}" onsubmit="return confirmarExclusao(this);" style="margin:0;">
+                          <button type="submit" class="ee-excluir" title="Excluir liberação"><i class="fas fa-trash"></i></button></form>
+                        {% elif not x.usada %}<span class="ee-tag" title="O dia já passou: a liberação não pode mais ser excluída"><i class="fas fa-lock"></i></span>{% endif %}
+                      </td>{% endif %}
+                    </tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </div>
+          {% else %}
+            <p class="dz-muted" style="margin:0;">{% if ver_todos %}Nenhuma refeição extra liberada nesta semana.{% else %}Você não liberou refeição extra nesta semana.{% endif %}</p>
+          {% endif %}
+        </div>
+        <script>
+          function confirmarExclusao(form) {
+            if (form.dataset.ok) return true;
+            var b = form.querySelector('button');
+            b.innerHTML = '<i class="fas fa-check"></i> Confirmar'; b.classList.add('is-confirmar');
+            form.dataset.ok = '1';
+            setTimeout(function () { delete form.dataset.ok; b.innerHTML = '<i class="fas fa-trash"></i>'; b.classList.remove('is-confirmar'); }, 4000);
+            return false;
+          }
+        </script>
+        {% if pode_lancar %}
+        <script>
+          (function () {
+            var COLABS = {{ colabs | tojson }};
+            var REF = {{ refeicoes | map('list') | list | tojson }};   // [chave, nome, ícone]
+            var NOME_REF = {}, ICO_REF = {}; REF.forEach(function (r) { NOME_REF[r[0]] = r[1]; ICO_REF[r[0]] = r[2]; });
+            var OBS_MIN = {{ obs_min }};
+            var porId = {}; COLABS.forEach(function (c) { porId[c.id] = c; c.busca = (c.nome + ' ' + c.cpf.replace(/\D/g, '')).toLowerCase(); });
+            var sel = {};          // "id:ref" -> true
+            var MAX = 60;
+            var $ = function (id) { return document.getElementById(id); };
+            function esc(s) { return String(s || '').replace(/[&<>"']/g, function (ch) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]; }); }
+            function semAcento(s) { return s.normalize('NFD').replace(/[̀-ͯ]/g, ''); }
+
+            function buscar() {
+              var q = semAcento($('ee-busca').value.trim().toLowerCase()), qd = q.replace(/\D/g, ''), dep = $('ee-dep').value;
+              var box = $('ee-resultados');
+              if (q.length < 3 && !dep) {
+                box.innerHTML = '<p class="ee-vazio"><i class="fas fa-magnifying-glass"></i> Busque pelo nome ou CPF, ou escolha um departamento, para ver os colaboradores.</p>';
+                return;
+              }
+              var achados = COLABS.filter(function (c) {
+                var okq = q.length < 3 || semAcento(c.busca).indexOf(q) !== -1 || (qd.length >= 3 && c.busca.indexOf(qd) !== -1);
+                return okq && (!dep || c.departamento === dep);
+              });
+              if (!achados.length) { box.innerHTML = '<p class="ee-vazio">Nenhum colaborador encontrado.</p>'; return; }
+              var linhas = achados.slice(0, MAX).map(function (c) {
+                var cel = REF.map(function (r) {
+                  var k = c.id + ':' + r[0];
+                  if (c.liberaveis.indexOf(r[0]) === -1) return '<td class="ee-col-ref"><span class="ee-tag" title="A escala já dá esta refeição">na escala</span></td>';
+                  return '<td class="ee-col-ref"><label class="ee-marca"><input type="checkbox" data-k="' + k + '"' + (sel[k] ? ' checked' : '') +
+                         ' aria-label="Liberar ' + esc(r[1].toLowerCase()) + ' para ' + esc(c.nome) + '"><span></span></label></td>';
+                }).join('');
+                return '<tr><td><strong>' + esc(c.nome) + '</strong><small>' + esc(c.cpf) + '</small></td><td>' + esc(c.departamento || '—') +
+                       '</td><td><small class="ee-escala">' + esc(c.escala) + '</small></td>' + cel + '</tr>';
+              }).join('');
+              box.innerHTML = '<div class="ee-tabela-wrap"><table class="ee-tabela"><thead><tr><th>Colaborador</th><th>Departamento</th><th>Escala</th>' +
+                REF.map(function (r) { return '<th class="ee-col-ref"><i class="fas ' + r[2] + '"></i> ' + esc(r[1]) + '</th>'; }).join('') +
+                '</tr></thead><tbody>' + linhas + '</tbody></table></div>' +
+                (achados.length > MAX ? '<p class="ee-mais">Mostrando ' + MAX + ' de ' + achados.length + '. Refine a busca.</p>' : '');
+            }
+            function atualizar() {
+              var chaves = Object.keys(sel);
+              var diasCb = Array.prototype.filter.call(document.querySelectorAll('input[name="dias"]'), function (c) { return c.checked; });
+              var dias = diasCb.length, obsOk = $('ee-obs').value.trim().length >= OBS_MIN;
+              $('ee-inputs').innerHTML = chaves.map(function (k) { return '<input type="hidden" name="liberar" value="' + k + '">'; }).join('');
+              $('ee-selecao').hidden = !chaves.length;
+              // dias escolhidos, no topo do quadro
+              $('ee-sel-dias').innerHTML = dias ? diasCb.map(function (c) {
+                  var l = c.closest('.ee-dia');
+                  return '<span class="ee-sel-dia"><i class="fas fa-calendar-day"></i> ' + esc(l.querySelector('.ee-dia-sem').textContent.replace(' · hoje', '')) +
+                         ' ' + esc(l.querySelector('.ee-dia-num').textContent) + '</span>';
+                }).join('') : '<span class="ee-sel-falta"><i class="fas fa-triangle-exclamation"></i> Nenhum dia escolhido na agenda</span>';
+              // um card por colaborador, com as refeições em destaque
+              var grupos = {}, ordem = [];
+              chaves.forEach(function (k) { var p = k.split(':'); if (!grupos[p[0]]) { grupos[p[0]] = []; ordem.push(p[0]); } grupos[p[0]].push(p[1]); });
+              $('ee-chips').innerHTML = ordem.map(function (id) {
+                var c = porId[id] || { nome: '#' + id, cpf: '', departamento: '', escala: '' };
+                var refs = REF.filter(function (r) { return grupos[id].indexOf(r[0]) !== -1; }).map(function (r) {
+                  return '<span class="ee-ref is-' + r[0] + '"><i class="fas ' + r[2] + '"></i> ' + esc(r[1]) +
+                         ' <button type="button" data-tirar="' + id + ':' + r[0] + '" title="Tirar ' + esc(r[1].toLowerCase()) + '" aria-label="Tirar ' + esc(r[1].toLowerCase()) + ' de ' + esc(c.nome) + '">&times;</button></span>';
+                }).join('');
+                return '<div class="ee-sel-card"><span class="ee-avatar">' + esc((c.nome || '?').charAt(0)) + '</span>' +
+                  '<div class="ee-sel-info"><strong>' + esc(c.nome) + '</strong><small>' + esc(c.cpf) + (c.departamento ? ' · ' + esc(c.departamento) : '') +
+                  '</small><small class="ee-sel-esc">' + esc(c.escala) + '</small><div class="ee-sel-refs">' + refs + '</div></div>' +
+                  '<button type="button" class="ee-sel-tirar" data-tirar-colab="' + id + '" title="Tirar ' + esc(c.nome) + '" aria-label="Tirar ' + esc(c.nome) + ' da seleção"><i class="fas fa-xmark"></i></button></div>';
+              }).join('');
+              var b = $('btn-enviar'), total = chaves.length * dias;
+              b.disabled = !total || !obsOk;
+              $('ee-resumo').textContent = !dias && !chaves.length ? 'Escolha os dias e a refeição'
+                : !dias ? 'Escolha os dias na agenda' : !chaves.length ? 'Marque a refeição do colaborador'
+                : !obsOk ? 'Preencha a observação'
+                : 'Liberar ' + total + ' refeição(ões): ' + ordem.length + ' colaborador(es) em ' + dias + ' dia(s)';
+            }
+            $('ee-busca').addEventListener('input', buscar);
+            $('ee-dep').addEventListener('change', buscar);
+            $('ee-resultados').addEventListener('change', function (e) {
+              var k = e.target.dataset.k; if (!k) return;
+              if (e.target.checked) sel[k] = true; else delete sel[k];
+              atualizar();
+            });
+            $('ee-chips').addEventListener('click', function (e) {
+              var bt = e.target.closest('button'); if (!bt) return;
+              if (bt.dataset.tirar) delete sel[bt.dataset.tirar];
+              if (bt.dataset.tirarColab) Object.keys(sel).forEach(function (k) { if (k.split(':')[0] === bt.dataset.tirarColab) delete sel[k]; });
+              buscar(); atualizar();
+            });
+            $('ee-obs').addEventListener('input', atualizar);
+            document.querySelectorAll('input[name="dias"]').forEach(function (cb) {
+              cb.addEventListener('change', function () { cb.closest('.ee-dia').classList.toggle('is-on', cb.checked); atualizar(); });
+            });
+            $('ee-busca').addEventListener('keydown', function (e) { if (e.key === 'Enter') e.preventDefault(); });
+            atualizar();
+          })();
+        </script>
+        {% endif %}
+      {% elif module == 'relatorio_extra_declarado' %}
+        {% with messages = get_flashed_messages(with_categories=true) %}
+          {% if messages %}<div class="flash-container" id="flash-container">
+            {% for category, message in messages %}<div class="flash-message {{ category }}">{{ message }}</div>{% endfor %}
+          </div>{% endif %}
+        {% endwith %}
+        <div class="relatorios-content">
+          <h2><i class="fas fa-user-shield"></i> Plantão extra declarado no totem</h2>
+          <div class="relatorio-form-card">
+            <form method="POST" action="{{ url_for('relatorio_extra_declarado') }}" class="form-grid" style="grid-template-columns:1fr 1fr;">
+              <div class="form-group"><label for="xd-ini">Data inicial</label><input type="date" id="xd-ini" name="data_inicial" value="{{ ini_padrao }}" required></div>
+              <div class="form-group"><label for="xd-fim">Data final</label><input type="date" id="xd-fim" name="data_final" value="{{ fim_padrao }}" required></div>
+              <div class="form-group"><label for="xd-dep">Departamento</label>
+                <select id="xd-dep" name="departamento"><option value="">Todos</option>{% for d in deps %}<option value="{{ d }}">{{ d }}</option>{% endfor %}</select></div>
+              <div class="form-group"><label for="xd-sit">Situação</label>
+                <select id="xd-sit" name="situacao"><option value="">Todas</option><option value="sem_aprovacao">Só sem aprovação do gestor</option><option value="aprovadas">Só aprovadas depois</option></select></div>
+              <div class="relatorio-actions" style="grid-column:span 2;">
+                <button type="submit" name="tipo_relatorio" value="pdf" id="btn-enviar"><i class="fas fa-file-pdf"></i> Exportar em PDF</button>
+                <button type="submit" name="tipo_relatorio" value="excel" class="btn-cancelar"><i class="fas fa-file-excel"></i> Exportar em Excel</button>
+              </div>
+            </form>
+          </div>
+          <div class="card-box note-box is-info">
+            <h3><i class="fas fa-circle-info"></i> Sobre este relatório</h3>
+            <p class="dz-muted" style="margin:0;line-height:1.7;">
+              Colaboradores que, no totem, pediram uma refeição que a escala não dá, <strong>sem liberação do gestor</strong> (Refeitório › Escala Extra),
+              e confirmaram estar de plantão extra, cientes do aviso de advertência. Mostra quem ficou <strong>sem aprovação</strong> e quem teve a
+              Escala Extra lançada depois por um gestor, a reincidência por colaborador, os totais por departamento, refeição e dia, e a lista
+              com data, hora, senha e o totem usado.
+            </p>
+          </div>
+        </div>
+      {% elif module == 'relatorio_escala_extra' %}
+        {% with messages = get_flashed_messages(with_categories=true) %}
+          {% if messages %}<div class="flash-container" id="flash-container">
+            {% for category, message in messages %}<div class="flash-message {{ category }}">{{ message }}</div>{% endfor %}
+          </div>{% endif %}
+        {% endwith %}
+        <div class="relatorios-content">
+          <h2><i class="fas fa-user-clock"></i> Relatório de Escala Extra</h2>
+          <div class="relatorio-form-card">
+            <form method="POST" action="{{ url_for('relatorio_escala_extra') }}" class="form-grid" style="grid-template-columns:1fr 1fr;">
+              <div class="form-group"><label for="ex-ini">Data inicial</label><input type="date" id="ex-ini" name="data_inicial" value="{{ ini_padrao }}" required></div>
+              <div class="form-group"><label for="ex-fim">Data final</label><input type="date" id="ex-fim" name="data_final" value="{{ fim_padrao }}" required></div>
+              <div class="form-group"><label for="ex-dep">Departamento</label>
+                <select id="ex-dep" name="departamento"><option value="">Todos</option>{% for d in deps %}<option value="{{ d }}">{{ d }}</option>{% endfor %}</select></div>
+              <div class="form-group"><label for="ex-sit">Situação</label>
+                <select id="ex-sit" name="situacao"><option value="">Todas</option><option value="usadas">Só as usadas</option><option value="nao_usadas">Só as não usadas</option></select></div>
+              <div class="relatorio-actions" style="grid-column:span 2;">
+                <button type="submit" name="tipo_relatorio" value="pdf" id="btn-enviar"><i class="fas fa-file-pdf"></i> Exportar em PDF</button>
+                <button type="submit" name="tipo_relatorio" value="excel" class="btn-cancelar"><i class="fas fa-file-excel"></i> Exportar em Excel</button>
+              </div>
+            </form>
+          </div>
+          <div class="card-box note-box is-info">
+            <h3><i class="fas fa-circle-info"></i> Sobre este relatório</h3>
+            <p class="dz-muted" style="margin:0;line-height:1.7;">
+              Refeições extras liberadas pelos gestores em Refeitório › Escala Extra, para colaboradores de plantão, pela data da refeição.
+              Traz os totais (liberadas, usadas no totem, não usadas e custo das usadas pelo custo de refeição vigente no dia),
+              os totais por refeição, por gestor que aprovou, por departamento, por colaborador e por dia, e a lista de cada liberação
+              com o colaborador, a refeição, quem aprovou e se foi usada.
+            </p>
+          </div>
+        </div>
       {% elif module == 'dispensa_avarias_relatorio' %}
         {% with messages = get_flashed_messages(with_categories=true) %}
           {% if messages %}<div class="flash-container" id="flash-container">

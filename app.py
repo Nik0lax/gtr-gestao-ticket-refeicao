@@ -973,9 +973,14 @@ def msg_cardapio_fora_do_horario():
             "Escolha de novo.")
 
 
-def checar_direito_refeicao(cur, cpf, escala_id, limite_antigo, refeicao):
+def checar_direito_refeicao(cur, cpf, escala_id, limite_antigo, refeicao, declarado=False):
     """Confere se o colaborador pode emitir a senha desta refeição hoje.
-    Retorna None se pode, ou a mensagem para o totem. Chamar DENTRO de trava_emissao()."""
+    Retorna None se pode, ou a mensagem para o totem. Chamar DENTRO de trava_emissao().
+    declarado=True: o colaborador confirmou no totem que está de plantão extra (sem liberação do gestor) —
+    vale só para refeição que a escala não dá, uma por refeição/dia. g.sem_direito_escala marca a recusa
+    "a escala não dá esta refeição", que é a que permite a pergunta do plantão extra."""
+    g.pop('sem_direito_escala', None)
+    g.pop('extra_declarado', None)
     hoje = date.today()
     cur.execute("SELECT data_hora, tipo_refeicao FROM emissoes_senha WHERE cpf=%s AND DATE(data_hora)=%s",
                 (cpf, hoje))
@@ -989,12 +994,30 @@ def checar_direito_refeicao(cur, cpf, escala_id, limite_antigo, refeicao):
     if not e:
         return "Sua escala de trabalho não foi encontrada. Procure o administrador."
     nome, qtd = e[0], {'cafe': e[1], 'almoco': e[2], 'janta': e[3]}
-    limite_dia = sum(qtd.values()) if e[4] is None else min(e[4], sum(qtd.values()))
+    # Escala Extra (plantão): o gestor libera para o dia uma refeição que a escala não dá
+    padrao = dict(qtd)
+    extras = [x for x in escala_extras_do_dia(cur, cpf, hoje) if padrao[x['refeicao']] == 0]
+    for x in extras:
+        qtd[x['refeicao']] += 1
+    n_decl = 0
+    if declarado and padrao[refeicao] == 0 and not any(x['refeicao'] == refeicao for x in extras):
+        qtd[refeicao] += 1          # plantão extra declarado no totem (sem liberação do gestor)
+        n_decl = 1
+    # declarações de plantão extra já feitas hoje (outras refeições) também ampliam o limite do dia
+    init_extra_declarado()
+    cur.execute("SELECT refeicao FROM extra_declarado WHERE cpf=%s AND data=%s", (cpf_formatado(cpf), hoje))
+    for (ref_d,) in cur.fetchall():
+        if padrao.get(ref_d) == 0 and not any(x['refeicao'] == ref_d for x in extras) and ref_d != refeicao:
+            qtd[ref_d] += 1
+            n_decl += 1
+        elif ref_d == refeicao and not n_decl:
+            qtd[ref_d] += 1          # já declarou esta refeição hoje: conta para recusar a segunda
+    limite_dia = sum(qtd.values()) if e[4] is None else min(e[4] + len(extras) + n_decl, sum(qtd.values()))
     rotulo = REFEICAO_NOME[refeicao]
-    if limite_dia == 0:
-        return f"A escala {nome} não dá direito a refeição."
-    if qtd[refeicao] == 0:
-        return f"A escala {nome} não dá direito ao {rotulo.lower()}."
+    if limite_dia == 0 or qtd[refeicao] == 0:
+        g.sem_direito_escala = True
+        return (f"A escala {nome} não dá direito a refeição." if limite_dia == 0
+                else f"A escala {nome} não dá direito ao {rotulo.lower()}.")
     t = get_turnos()
     desta = sum(1 for dh, _tr in emitidas if classificar_refeicao(dh.time(), t) == refeicao)
     if desta >= qtd[refeicao]:
@@ -1002,7 +1025,154 @@ def checar_direito_refeicao(cur, cpf, escala_id, limite_antigo, refeicao):
                 else f"Você já emitiu as {qtd[refeicao]} senhas de {rotulo.lower()} de hoje.")
     if len(emitidas) >= limite_dia:
         return f"Você atingiu o limite de {limite_dia} refeição(ões) por dia da sua escala."
+    if padrao[refeicao] == 0:
+        # o direito desta refeição veio da Escala Extra: a emissão marca a liberação como usada
+        g.escala_extra = next((x for x in extras if x['refeicao'] == refeicao and not x['emissao_id']), None)
+        if not g.escala_extra and declarado:
+            g.extra_declarado = {'refeicao': refeicao, 'escala': nome}
     return None
+
+
+# ─── REFEITÓRIO: ESCALA EXTRA (plantão extra dá direito a refeição que a escala não dá) ───────────
+ESCALA_EXTRA_DIAS = 30   # o gestor lança de hoje até 30 dias à frente
+ESCALA_EXTRA_OBS_MIN = 5  # observação obrigatória (motivo do plantão extra)
+_escala_extra_ok = False
+
+
+def init_escala_extra():
+    global _escala_extra_ok
+    if _escala_extra_ok:
+        return
+    cur = mysql.connection.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS escala_extra (
+            id             INT AUTO_INCREMENT PRIMARY KEY,
+            data           DATE NOT NULL COMMENT 'Dia da REFEIÇÃO (café após o plantão noturno = dia seguinte)',
+            colaborador_id INT NOT NULL,
+            refeicao       VARCHAR(10) NOT NULL COMMENT 'cafe | almoco | janta',
+            nome           VARCHAR(200) NOT NULL COMMENT 'Dados do colaborador no lançamento (o relatório não depende do cadastro)',
+            cpf            VARCHAR(20) NOT NULL,
+            departamento   VARCHAR(200) DEFAULT NULL,
+            escala_nome    VARCHAR(80) DEFAULT NULL,
+            observacao     VARCHAR(255) DEFAULT NULL,
+            lancado_por    VARCHAR(120) NOT NULL COMMENT 'Gestor que aprovou a refeição extra',
+            lancado_em     TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+            emissao_id     INT DEFAULT NULL COMMENT 'Senha que usou a refeição extra',
+            usado_em       DATETIME DEFAULT NULL,
+            UNIQUE KEY uk_escala_extra (data, colaborador_id, refeicao),
+            KEY idx_ee_cpf_data (cpf, data)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+    """)
+    # quem lançou (id do usuário): o gestor só vê e exclui o que ele mesmo lançou
+    cur.execute("ALTER TABLE escala_extra ADD COLUMN IF NOT EXISTS lancado_por_id INT DEFAULT NULL AFTER lancado_por")
+    cur.execute("ALTER TABLE escala_extra ADD INDEX IF NOT EXISTS idx_ee_autor (lancado_por_id, data)")
+    mysql.connection.commit()
+    cur.close()
+    _escala_extra_ok = True
+
+
+def escala_extras_do_dia(cur, cpf, dia):
+    init_escala_extra()
+    cur.execute("SELECT id, refeicao, lancado_por, emissao_id FROM escala_extra WHERE cpf=%s AND data=%s ORDER BY id",
+                (cpf_formatado(cpf), dia))
+    return [{'id': r[0], 'refeicao': r[1], 'lancado_por': r[2], 'emissao_id': r[3]} for r in cur.fetchall()]
+
+
+def usar_escala_extra(cur, emissao_id):
+    """Depois do INSERT da senha (mesma transação): marca a Escala Extra que deu o direito. Devolve o texto para
+    a mensagem do totem, ou ''."""
+    x = g.pop('escala_extra', None)
+    if not x:
+        return ''
+    cur.execute("UPDATE escala_extra SET emissao_id=%s, usado_em=NOW() WHERE id=%s AND emissao_id IS NULL",
+                (emissao_id, x['id']))
+    return f" Refeição extra (plantão) liberada por {x['lancado_por']}."
+
+
+# ─── PLANTÃO EXTRA DECLARADO NO TOTEM (extra de última hora, sem liberação do gestor) ──────────────
+# O colaborador tenta uma refeição que a escala não dá e não há Escala Extra: o totem pergunta se ele está de
+# plantão extra, com o aviso abaixo. Se ele confirma, a senha sai e a declaração fica registrada para conferência.
+EXTRA_DECLARADO_AVISO = ("Declaro que estou realizando plantão extra hoje. Estou ciente de que este registro fica "
+                         "gravado com meu nome, data e hora, será conferido pela gestão e que declarar plantão extra "
+                         "sem a aprovação do meu gestor ou da diretoria pode gerar advertência administrativa.")
+EXTRA_PENDENTE_SEG = 120      # a pergunta vale por 2 minutos (totem compartilhado)
+_extra_declarado_ok = False
+
+
+def init_extra_declarado():
+    global _extra_declarado_ok
+    if _extra_declarado_ok:
+        return
+    cur = mysql.connection.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS extra_declarado (
+            id             INT AUTO_INCREMENT PRIMARY KEY,
+            emissao_id     INT NOT NULL COMMENT 'Senha emitida com a declaração',
+            data           DATE NOT NULL,
+            refeicao       VARCHAR(10) NOT NULL,
+            colaborador_id INT DEFAULT NULL,
+            nome           VARCHAR(200) NOT NULL,
+            cpf            VARCHAR(20) NOT NULL,
+            departamento   VARCHAR(200) DEFAULT NULL,
+            escala_nome    VARCHAR(80) DEFAULT NULL,
+            declarado_em   DATETIME NOT NULL,
+            totem          VARCHAR(120) DEFAULT NULL COMMENT 'Usuário logado no totem (ou acesso sem login)',
+            ip             VARCHAR(45) DEFAULT NULL,
+            aviso          TEXT NOT NULL COMMENT 'Texto exato que o colaborador confirmou',
+            KEY idx_ed_data (data),
+            KEY idx_ed_cpf (cpf, data)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+    """)
+    mysql.connection.commit()
+    cur.close()
+    _extra_declarado_ok = True
+
+
+def extra_pendente(cpf=None, refeicao=None):
+    """A pergunta do plantão extra em aberto neste totem (sessão), se ainda vale. Com cpf/refeicao, só se forem os mesmos."""
+    p = session.get('extra_pendente')
+    if not p or time_mod.time() - p.get('ts', 0) > EXTRA_PENDENTE_SEG:
+        return None
+    if cpf is not None and cpf_digitos(cpf) != cpf_digitos(p.get('cpf')):
+        return None
+    if refeicao is not None and refeicao != p.get('refeicao'):
+        return None
+    return p
+
+
+def perguntar_extra(cur, cpf, nome, refeicao, cardapio_id=None):
+    """Guarda a pergunta do plantão extra na sessão do totem (a tela mostra o aviso)."""
+    cur.execute(f"SELECT e.nome FROM colaboradores c LEFT JOIN escalas e ON e.id = c.escala_id WHERE {SQL_COLAB_POR_CPF}",
+                (cpf_digitos(cpf),))
+    esc = (cur.fetchone() or [''])[0] or ''
+    session['extra_pendente'] = {'cpf': cpf_formatado(cpf), 'nome': nome, 'refeicao': refeicao,
+                                 'refeicao_nome': REFEICAO_NOME[refeicao], 'escala': esc,
+                                 'cardapio_id': cardapio_id, 'ts': time_mod.time()}
+
+
+def registrar_extra_declarado(cur, emissao_id, cpf, nome, departamento):
+    """Depois do INSERT da senha (mesma transação): grava a declaração de plantão extra. Devolve o texto do totem."""
+    x = g.pop('extra_declarado', None)
+    if not x:
+        return ''
+    init_extra_declarado()
+    cur.execute(f"SELECT id FROM colaboradores WHERE {SQL_COLAB_POR_CPF}", (cpf_digitos(cpf),))
+    cid = (cur.fetchone() or [None])[0]
+    cur.execute("""INSERT INTO extra_declarado (emissao_id, data, refeicao, colaborador_id, nome, cpf, departamento,
+                   escala_nome, declarado_em, totem, ip, aviso) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,NOW(),%s,%s,%s)""",
+                (emissao_id, date.today(), x['refeicao'], cid, nome, cpf_formatado(cpf), departamento, x['escala'],
+                 session.get('usuario_nome') or 'Totem sem login', request.remote_addr, EXTRA_DECLARADO_AVISO))
+    session.pop('extra_pendente', None)
+    return " Plantão extra declarado: será conferido pela gestão."
+
+
+@app.route('/senha/extra/cancelar', methods=['POST'])
+def senha_extra_cancelar():
+    """O colaborador respondeu que NÃO está de plantão extra (ou desistiu): nada é emitido."""
+    session.pop('extra_pendente', None)
+    modo = request.args.get('modo', '')
+    flash("Senha não emitida: esta refeição não está na sua escala.", "error")
+    return redirect(url_for('emissao_senha_tablet' if modo == 'tablet' else 'emissao_senha'))
 
 
 def _ler_escala_form(prefixo=''):
@@ -2149,9 +2319,15 @@ def senha_colaborador():
                     flash("Sistema ocupado. Tente de novo em alguns segundos.", "error")
                     cur.close()
                     return redirect(url_for('senha_colaborador', **extra))
-                recusa = checar_direito_refeicao(cur, cpf, escala_id, limite_diario, refeicao_por_horario())
+                ref_agora = refeicao_por_horario()
+                declarado = request.form.get('declarar_extra') == '1' and request.form.get('ciente') == '1' \
+                    and bool(extra_pendente(cpf, ref_agora))
+                recusa = checar_direito_refeicao(cur, cpf, escala_id, limite_diario, ref_agora, declarado=declarado)
                 if recusa:
-                    flash(recusa, "error")
+                    if g.get('sem_direito_escala') and not declarado:
+                        perguntar_extra(cur, cpf, nome, ref_agora)    # o totem pergunta se é plantão extra
+                    else:
+                        flash(recusa, "error")
                     cur.close()
                     return redirect(url_for('senha_colaborador', **extra))
                 cur.execute("SELECT COALESCE(MAX(numero_senha),0) FROM emissoes_senha WHERE DATE(data_hora)=%s", (data_hoje,))
@@ -2159,9 +2335,11 @@ def senha_colaborador():
                 try:
                     cur.execute("INSERT INTO emissoes_senha (nome,cpf,cargo,departamento,data_hora,numero_senha) VALUES (%s,%s,%s,%s,%s,%s)",
                                 (nome, cpf, cargo, departamento, datetime.now(), novo_numero))
+                    emissao_id = cur.lastrowid
+                    txt_extra = usar_escala_extra(cur, emissao_id) + registrar_extra_declarado(cur, emissao_id, cpf, nome, departamento)
                     mysql.connection.commit()
-                    logger.info(f"{usuario_logado}: Senha Nº {novo_numero:03d} para CPF {cpf}.")
-                    flash(f"Senha Nº {novo_numero:03d} emitida com sucesso!", "success")
+                    logger.info(f"{usuario_logado}: Senha Nº {novo_numero:03d} para CPF {cpf}.{txt_extra}")
+                    flash(f"Senha Nº {novo_numero:03d} emitida com sucesso!{txt_extra}", "success")
                 except Exception as e:
                     mysql.connection.rollback()
                     flash("Erro ao registrar a senha.", "error")
@@ -2172,8 +2350,10 @@ def senha_colaborador():
         return redirect(url_for('senha_colaborador', **extra))
 
     if modo == 'tablet':
-        return render_template('emissao_senha_tablet.html', tipo_senha='colaborador')
-    return render_template('emissao_senha.html', tipo_senha='colaborador')
+        return render_template('emissao_senha_tablet.html', tipo_senha='colaborador', extra_pendente=extra_pendente(),
+                               extra_aviso=EXTRA_DECLARADO_AVISO)
+    return render_template('emissao_senha.html', tipo_senha='colaborador', extra_pendente=extra_pendente(),
+                           extra_aviso=EXTRA_DECLARADO_AVISO)
 
 
 @app.route('/senha/visitante', methods=['GET', 'POST'])
@@ -5320,6 +5500,492 @@ def dispensa_relatorio():
                            ini_padrao=hoje.replace(day=1).isoformat(), fim_padrao=hoje.isoformat())
 
 
+# ─── REFEITÓRIO › ESCALA EXTRA: telas do gestor e relatório ─────────────────────────────────────
+
+def _colaboradores_para_extra(cur):
+    """Colaboradores com escala e as refeições que a escala NÃO dá (as únicas que a Escala Extra libera)."""
+    cur.execute("""SELECT c.id, c.nome, c.cpf, c.departamento, e.nome, e.cafe, e.almoco, e.janta
+                   FROM colaboradores c JOIN escalas e ON e.id = c.escala_id ORDER BY c.nome""")
+    out = []
+    for cid, nome, cpf, dep, esc, cafe, alm, jan in cur.fetchall():
+        padrao = {'cafe': cafe, 'almoco': alm, 'janta': jan}
+        out.append({'id': cid, 'nome': nome, 'cpf': cpf_formatado(cpf), 'departamento': dep or '', 'escala': esc,
+                    'liberaveis': [k for k, _, _ in REFEICOES_COLAB if not padrao[k]]})
+    return out
+
+
+def _escala_extra_lista(cur, data_ini, data_fim, departamento=None, autor_id=None):
+    cur.execute("""SELECT x.id, x.data, x.colaborador_id, x.refeicao, x.nome, x.cpf, x.departamento, x.escala_nome,
+                          x.observacao, x.lancado_por, x.lancado_em, x.emissao_id, x.usado_em, s.numero_senha
+                   FROM escala_extra x LEFT JOIN emissoes_senha s ON s.id = x.emissao_id
+                   WHERE x.data BETWEEN %s AND %s""" + (" AND x.departamento = %s" if departamento else "") +
+                (" AND x.lancado_por_id = %s" if autor_id else "") + """ ORDER BY x.data, x.nome, x.refeicao""",
+                [data_ini, data_fim] + ([departamento] if departamento else []) + ([autor_id] if autor_id else []))
+    return [{'id': r[0], 'data': r[1], 'colaborador_id': r[2], 'refeicao': r[3], 'refeicao_nome': REFEICAO_NOME.get(r[3], r[3]),
+             'nome': r[4], 'cpf': r[5], 'departamento': r[6] or '', 'escala': r[7] or '', 'observacao': r[8] or '',
+             'lancado_por': r[9], 'lancado_em': r[10], 'usada': bool(r[11]), 'usado_em': r[12], 'senha': r[13]}
+            for r in cur.fetchall()]
+
+
+@app.route('/admin/refeitorio/escala-extra', methods=['GET', 'POST'])
+def escala_extra():
+    """Gestor libera refeição extra (plantão): escolhe um ou vários dias na agenda da semana, busca o(s)
+    colaborador(es) e marca as refeições que a escala não dá. Cada dia × colaborador × refeição vira uma liberação."""
+    if 'usuario_id' not in session:
+        return redirect('/')
+    init_escala_extra()
+    from datetime import timedelta
+    hoje = date.today()
+    limite = hoje + timedelta(days=ESCALA_EXTRA_DIAS)
+    segunda = lambda d: d - timedelta(days=d.weekday())
+    if request.method == 'POST':
+        dias = sorted({d for d in (_parse_data(v) for v in request.form.getlist('dias')) if d})
+        volta = redirect(url_for('escala_extra', semana=segunda(dias[0] if dias else hoje).isoformat()))
+        fora = [d for d in dias if not hoje <= d <= limite]
+        if not dias or fora:
+            flash(f"Escolha os dias na agenda: de hoje até {limite.strftime('%d/%m/%Y')} ({ESCALA_EXTRA_DIAS} dias à frente).", "error")
+            return volta
+        obs = ' '.join((request.form.get('observacao') or '').split())[:255]
+        if len(obs) < ESCALA_EXTRA_OBS_MIN:
+            flash(f"Informe a observação (mínimo {ESCALA_EXTRA_OBS_MIN} caracteres): por que o colaborador está de plantão extra.", "error")
+            return volta
+        pares = []
+        for v in request.form.getlist('liberar'):
+            cid, _, ref = v.partition(':')
+            if cid.isdigit() and ref in REFEICAO_NOME:
+                pares.append((int(cid), ref))
+        pares = list(dict.fromkeys(pares))
+        if not pares:
+            flash("Busque o colaborador e marque ao menos uma refeição.", "error")
+            return volta
+        usuario = get_usuario_logado()
+        cur = mysql.connection.cursor()
+        colabs = {c['id']: c for c in _colaboradores_para_extra(cur)}
+        feitos, recusados = [], []
+        try:
+            for cid, ref in pares:
+                c = colabs.get(cid)
+                if not c:
+                    recusados.append(f"colaborador #{cid} sem escala ou não encontrado")
+                    continue
+                if ref not in c['liberaveis']:
+                    recusados.append(f"{c['nome']}: a escala já dá {REFEICAO_NOME[ref].lower()}")
+                    continue
+                for dia in dias:
+                    cur.execute("""INSERT IGNORE INTO escala_extra (data, colaborador_id, refeicao, nome, cpf, departamento,
+                                   escala_nome, observacao, lancado_por, lancado_por_id) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                                (dia, cid, ref, c['nome'], c['cpf'], c['departamento'] or None, c['escala'], obs, usuario,
+                                 session.get('usuario_id')))
+                    if cur.rowcount:
+                        feitos.append(f"{c['nome']} ({REFEICAO_NOME[ref].lower()}, {dia.strftime('%d/%m')})")
+                    else:
+                        cur.execute("SELECT lancado_por FROM escala_extra WHERE data=%s AND colaborador_id=%s AND refeicao=%s",
+                                    (dia, cid, ref))
+                        quem = (cur.fetchone() or ['—'])[0]
+                        recusados.append(f"{c['nome']}: {REFEICAO_NOME[ref].lower()} de {dia.strftime('%d/%m')} já estava liberado por {quem}")
+            mysql.connection.commit()
+        except Exception as e:
+            mysql.connection.rollback()
+            cur.close()
+            logger.error(f"Erro ao lançar escala extra: {e}")
+            flash("Erro ao gravar. Nada foi liberado.", "error")
+            return volta
+        cur.close()
+        if feitos:
+            flash(f"{len(feitos)} refeição(ões) extra liberada(s) em {len(dias)} dia(s).", "success")
+            logger.info(f"{usuario} liberou escala extra: {'; '.join(feitos)}.")
+        if recusados:
+            flash("Não liberadas: " + '; '.join(recusados[:8]) + (f" … e mais {len(recusados) - 8}" if len(recusados) > 8 else '') + '.', "error")
+        auditar(alvo=', '.join(d.strftime('%d/%m/%Y') for d in dias),
+                detalhes={'liberadas': feitos[:100], 'qtd': len(feitos), 'recusadas': len(recusados), 'observacao': obs})
+        return volta
+
+    ini = segunda(_parse_data(request.args.get('semana'), hoje))
+    fim = ini + timedelta(days=6)
+    ver_todos = _eh_admin()   # o Administrador vê (e exclui) tudo; o gestor, só o que ele lançou
+    cur = mysql.connection.cursor()
+    colabs = _colaboradores_para_extra(cur)
+    lancados = _escala_extra_lista(cur, ini, fim, autor_id=None if ver_todos else session.get('usuario_id'))
+    cur.close()
+    por_dia = {}
+    for x in lancados:
+        por_dia.setdefault(x['data'], []).append(x)
+    agenda = [{'data': d, 'iso': d.isoformat(), 'dia_semana': _DIAS_SEMANA_PT[d.weekday()], 'hoje': d == hoje,
+               'liberavel': hoje <= d <= limite, 'qtd': len(por_dia.get(d, [])),
+               'usadas': sum(1 for x in por_dia.get(d, []) if x['usada'])}
+              for d in (ini + timedelta(days=i) for i in range(7))]
+    return render_template('menu_admin.html', module='escala_extra', usuario=get_usuario_logado(),
+                           agenda=agenda, semana_ini=ini, semana_fim=fim, hoje_iso=hoje.isoformat(), limite=limite,
+                           semana_ant=(ini - timedelta(days=7)).isoformat(), semana_prox=(ini + timedelta(days=7)).isoformat(),
+                           semana_atual=segunda(hoje).isoformat(),
+                           pode_lancar=any(d['liberavel'] for d in agenda) and pode('escala_extra', 'incluir'),
+                           colabs=colabs, lancados=lancados, refeicoes=REFEICOES_COLAB, obs_min=ESCALA_EXTRA_OBS_MIN,
+                           ver_todos=ver_todos,
+                           departamentos=sorted({c['departamento'] for c in colabs if c['departamento']}),
+                           escalas_nomes=sorted({c['escala'] for c in colabs}))
+
+
+@app.route('/admin/refeitorio/escala-extra/<int:extra_id>/excluir', methods=['POST'])
+def escala_extra_excluir(extra_id):
+    if 'usuario_id' not in session:
+        return redirect('/')
+    from datetime import timedelta
+    init_escala_extra()
+    cur = mysql.connection.cursor()
+    cur.execute("SELECT data, nome, refeicao, emissao_id, lancado_por_id, lancado_por FROM escala_extra WHERE id=%s", (extra_id,))
+    x = cur.fetchone()
+    if not x:
+        cur.close()
+        flash("Liberação não encontrada.", "error")
+        return redirect(url_for('escala_extra'))
+    if not _eh_admin() and x[4] != session.get('usuario_id'):
+        cur.close()
+        flash(f"Só quem lançou ({x[5]}) pode excluir esta liberação.", "error")
+        return redirect(url_for('escala_extra', semana=(x[0] - timedelta(days=x[0].weekday())).isoformat()))
+    if not _eh_admin() and x[0] < date.today():
+        # dia já passou: a liberação vira histórico (relatório de usadas/não usadas)
+        cur.close()
+        flash(f"A liberação de {x[0].strftime('%d/%m/%Y')} já passou e não pode mais ser excluída.", "error")
+        return redirect(url_for('escala_extra', semana=(x[0] - timedelta(days=x[0].weekday())).isoformat()))
+    if x[3]:
+        cur.close()
+        flash(f"{x[1]} já usou a refeição extra: a liberação não pode ser excluída.", "error")
+        return redirect(url_for('escala_extra', semana=(x[0] - timedelta(days=x[0].weekday())).isoformat()))
+    cur.execute("DELETE FROM escala_extra WHERE id=%s AND emissao_id IS NULL", (extra_id,))
+    mysql.connection.commit()
+    cur.close()
+    auditar(alvo=f"{x[1]} · {REFEICAO_NOME.get(x[2], x[2])} · {x[0].strftime('%d/%m/%Y')}")
+    logger.info(f"{get_usuario_logado()} excluiu a escala extra de {x[1]} ({x[2]}, {x[0]}).")
+    flash(f"Liberação de {REFEICAO_NOME.get(x[2], x[2]).lower()} para {x[1]} excluída.", "success")
+    return redirect(url_for('escala_extra', semana=(x[0] - timedelta(days=x[0].weekday())).isoformat()))
+
+
+def _escala_extra_dados(data_ini, data_fim, departamento=None, situacao=''):
+    """Relatório: totais, por refeição, por quem aprovou, por departamento, por dia e a lista."""
+    from collections import OrderedDict
+    init_escala_extra()
+    cur = mysql.connection.cursor()
+    lista = _escala_extra_lista(cur, data_ini, data_fim, departamento)
+    cur.close()
+    if situacao == 'usadas':
+        lista = [x for x in lista if x['usada']]
+    elif situacao == 'nao_usadas':
+        lista = [x for x in lista if not x['usada']]
+    custos = {}
+    for x in lista:
+        if x['data'] not in custos:
+            custos[x['data']] = get_custos_na_data(x['data'])
+        x['custo'] = float(custos[x['data']].get(x['refeicao'], {}).get('custo_unitario', 0) or 0) if x['usada'] else 0.0
+
+    def agrupa(chave, rotulo=None):
+        d = OrderedDict()
+        for x in lista:
+            k = chave(x)
+            a = d.setdefault(k, {'nome': rotulo(x) if rotulo else k, 'qtd': 0, 'usadas': 0, 'custo': 0.0})
+            a['qtd'] += 1
+            a['usadas'] += x['usada']
+            a['custo'] += x['custo']
+        for a in d.values():
+            a['nao_usadas'] = a['qtd'] - a['usadas']
+            a['pct_uso'] = round(a['usadas'] * 100 / a['qtd'], 1) if a['qtd'] else 0
+        return d
+
+    ordem_ref = {k: i for i, (k, _, _) in enumerate(REFEICOES_COLAB)}
+    por_ref = agrupa(lambda x: x['refeicao'], lambda x: x['refeicao_nome'])
+    tot = {'lancadas': len(lista), 'usadas': sum(x['usada'] for x in lista),
+           'custo': sum(x['custo'] for x in lista), 'colaboradores': len({x['colaborador_id'] for x in lista}),
+           'aprovadores': len({x['lancado_por'] for x in lista}), 'dias': (data_fim - data_ini).days + 1}
+    tot['nao_usadas'] = tot['lancadas'] - tot['usadas']
+    tot['pct_uso'] = round(tot['usadas'] * 100 / tot['lancadas'], 1) if tot['lancadas'] else 0
+    ordena = lambda d: sorted(d.values(), key=lambda a: (-a['qtd'], str(a['nome'])))
+    return {'tot': tot, 'lista': lista,
+            'por_refeicao': [por_ref[k] for k in sorted(por_ref, key=lambda k: ordem_ref.get(k, 9))],
+            'por_aprovador': ordena(agrupa(lambda x: x['lancado_por'])),
+            'por_departamento': ordena(agrupa(lambda x: x['departamento'] or 'Sem departamento')),
+            'por_colaborador': ordena(agrupa(lambda x: x['colaborador_id'], lambda x: f"{x['nome']} · {x['departamento'] or '—'}")),
+            'por_dia': list(agrupa(lambda x: x['data']).values())}
+
+
+@app.route('/admin/relatorio/escala-extra', methods=['GET', 'POST'])
+def relatorio_escala_extra():
+    if 'usuario_id' not in session:
+        return redirect('/')
+    init_escala_extra()
+    cur = mysql.connection.cursor()
+    cur.execute("SELECT DISTINCT departamento FROM escala_extra WHERE departamento IS NOT NULL ORDER BY departamento")
+    deps = [r[0] for r in cur.fetchall()]
+    cur.close()
+    if request.method == 'POST':
+        data_ini = _parse_data(request.form.get('data_inicial'))
+        data_fim = _parse_data(request.form.get('data_final'))
+        if not data_ini or not data_fim or data_fim < data_ini:
+            flash("Informe um período válido (a data final não pode ser anterior à inicial).", "error")
+            return redirect(url_for('relatorio_escala_extra'))
+        depto = request.form.get('departamento') or None
+        situacao = request.form.get('situacao', '')
+        formato = request.form.get('tipo_relatorio', 'pdf')
+        dados = _escala_extra_dados(data_ini, data_fim, depto, situacao)
+        periodo = f"{data_ini.strftime('%d/%m/%Y')} até {data_fim.strftime('%d/%m/%Y')}"
+        agora = datetime.now().strftime('%d/%m/%Y %H:%M')
+        usuario = get_usuario_logado()
+        sit_txt = {'usadas': 'Só as usadas', 'nao_usadas': 'Só as não usadas'}.get(situacao, 'Todas')
+        tt = dados['tot']
+        logger.info(f"{usuario} emitiu o relatório de escala extra ({periodo}, {formato}): {tt['lancadas']} liberação(ões).")
+        auditar(detalhes={'periodo': periodo, 'departamento': depto or 'Todos', 'situacao': sit_txt, 'formato': formato,
+                          'lancadas': tt['lancadas'], 'usadas': tt['usadas']})
+        nome_arq = f"escala_extra_{data_ini.strftime('%Y%m%d')}_{data_fim.strftime('%Y%m%d')}"
+        if formato == 'excel':
+            import xlsxwriter
+            out = BytesIO()
+            wb = xlsxwriter.Workbook(out, {'in_memory': True})
+            F = lambda **k: wb.add_format({'font_name': 'Arial', 'font_size': 10, **k})
+            f_tit, f_sub, f_b = F(bold=True, font_size=13), F(font_color='#777777', font_size=9), F(bold=True)
+            f_th = F(bold=True, bg_color='#1e2d3a', font_color='#ffffff', border=1, align='center', text_wrap=True)
+            f_td, f_num = F(border=1), F(border=1, align='center')
+            f_val = F(border=1, num_format='R$ #,##0.00')
+            f_pct = F(border=1, num_format='0.0"%"', align='center')
+            f_tot = F(bold=True, bg_color='#1e2d3a', font_color='#ffffff', border=1)
+            f_totv = F(bold=True, bg_color='#1e2d3a', font_color='#ffffff', border=1, num_format='R$ #,##0.00')
+            f_data = F(border=1, num_format='dd/mm/yyyy', align='center')
+            f_dh = F(border=1, num_format='dd/mm/yyyy hh:mm', align='center')
+            ws = wb.add_worksheet('Resumo')
+            ws.write('A1', 'GTR – Relatório de Escala Extra (refeição de plantão)', f_tit)
+            ws.write('A2', get_instituicao(), f_sub)
+            ws.write('A4', 'Período:', f_b); ws.write('B4', periodo)
+            ws.write('A5', 'Departamento:', f_b); ws.write('B5', depto or 'Todos')
+            ws.write('A6', 'Situação:', f_b); ws.write('B6', sit_txt)
+            ws.write('A7', 'Gerado em:', f_b); ws.write('B7', f"{agora} por {usuario}")
+            for i, (rot, v, fm) in enumerate([
+                    ('Refeições extras liberadas', tt['lancadas'], f_num), ('Usadas no totem', tt['usadas'], f_num),
+                    ('Não usadas', tt['nao_usadas'], f_num), ('Aproveitamento', tt['pct_uso'], f_pct),
+                    ('Custo das refeições usadas', tt['custo'], f_val), ('Colaboradores', tt['colaboradores'], f_num),
+                    ('Gestores que aprovaram', tt['aprovadores'], f_num)], start=9):
+                ws.write(i, 0, rot, f_td); ws.write(i, 1, v, fm)
+            ws.set_column(0, 0, 30); ws.set_column(1, 1, 22)
+
+            def aba(nome, titulo, linhas, data=False):
+                w = wb.add_worksheet(nome)
+                w.write_row(0, 0, [titulo, 'Liberadas', 'Usadas', 'Não usadas', 'Aproveitamento', 'Custo'], f_th)
+                for i, a in enumerate(linhas, start=1):
+                    if data:
+                        w.write_datetime(i, 0, datetime.combine(a['nome'], time(0, 0)), f_data)
+                    else:
+                        w.write(i, 0, str(a['nome']), f_td)
+                    w.write(i, 1, a['qtd'], f_num); w.write(i, 2, a['usadas'], f_num); w.write(i, 3, a['nao_usadas'], f_num)
+                    w.write(i, 4, a['pct_uso'], f_pct); w.write(i, 5, a['custo'], f_val)
+                i = len(linhas) + 1
+                w.write(i, 0, 'TOTAL', f_tot); w.write(i, 1, tt['lancadas'], f_tot); w.write(i, 2, tt['usadas'], f_tot)
+                w.write(i, 3, tt['nao_usadas'], f_tot); w.write(i, 4, '', f_tot); w.write(i, 5, tt['custo'], f_totv)
+                w.set_column(0, 0, 40); w.set_column(1, 5, 14)
+            aba('Por refeição', 'Refeição', dados['por_refeicao'])
+            aba('Por quem aprovou', 'Aprovado por', dados['por_aprovador'])
+            aba('Por departamento', 'Departamento', dados['por_departamento'])
+            aba('Por colaborador', 'Colaborador', dados['por_colaborador'])
+            aba('Por dia', 'Data', dados['por_dia'], data=True)
+            wl = wb.add_worksheet('Liberações')
+            cab = ['Data da refeição', 'Colaborador', 'CPF', 'Departamento', 'Escala', 'Refeição extra', 'Aprovado por',
+                   'Lançado em', 'Observação', 'Situação', 'Senha', 'Usada em', 'Custo']
+            wl.write_row(0, 0, cab, f_th)
+            for i, x in enumerate(dados['lista'], start=1):
+                wl.write_datetime(i, 0, datetime.combine(x['data'], time(0, 0)), f_data)
+                wl.write_row(i, 1, [x['nome'], x['cpf'], x['departamento'], x['escala'], x['refeicao_nome'], x['lancado_por']], f_td)
+                if x['lancado_em']:
+                    wl.write_datetime(i, 7, x['lancado_em'], f_dh)
+                else:
+                    wl.write(i, 7, '', f_td)
+                wl.write(i, 8, x['observacao'], f_td); wl.write(i, 9, 'Usada' if x['usada'] else 'Não usada', f_num)
+                wl.write(i, 10, f"{x['senha']:03d}" if x['senha'] else '', f_num)
+                if x['usado_em']:
+                    wl.write_datetime(i, 11, x['usado_em'], f_dh)
+                else:
+                    wl.write(i, 11, '', f_td)
+                wl.write(i, 12, x['custo'], f_val)
+            wl.set_column(0, 0, 13); wl.set_column(1, 1, 34); wl.set_column(2, 2, 15); wl.set_column(3, 4, 26)
+            wl.set_column(5, 6, 18); wl.set_column(7, 7, 16); wl.set_column(8, 8, 30); wl.set_column(9, 12, 12)
+            wl.autofilter(0, 0, max(len(dados['lista']), 1), len(cab) - 1)
+            wl.freeze_panes(1, 0)
+            wb.close()
+            out.seek(0)
+            return send_file(out, download_name=nome_arq + '.xlsx', as_attachment=True)
+        html = render_template('relatorio_escala_extra.html', dados=dados, periodo=periodo, agora=agora,
+                               departamento=depto or 'Todos', situacao=sit_txt, nome_instituicao=get_instituicao())
+        return send_file(BytesIO(gerar_pdf(html)), download_name=nome_arq + '.pdf', as_attachment=True)
+    hoje = date.today()
+    return render_template('menu_admin.html', modulo='relatorio_escala_extra', module='relatorio_escala_extra',
+                           usuario=get_usuario_logado(), deps=deps,
+                           ini_padrao=hoje.replace(day=1).isoformat(), fim_padrao=hoje.isoformat())
+
+
+# ─── RELATÓRIO: PLANTÃO EXTRA DECLARADO NO TOTEM (sem passar pelo fluxo do gestor) ──────────────
+
+def _extra_declarado_dados(data_ini, data_fim, departamento=None, situacao=''):
+    """Declarações de plantão extra feitas no totem. "Aprovada depois" = um gestor lançou a Escala Extra do
+    mesmo colaborador, dia e refeição (a qualquer momento); senão, "sem aprovação"."""
+    from collections import OrderedDict
+    init_extra_declarado()
+    init_escala_extra()
+    cur = mysql.connection.cursor()
+    cur.execute("""SELECT d.id, d.data, d.refeicao, d.nome, d.cpf, d.departamento, d.escala_nome, d.declarado_em, d.totem,
+                          s.numero_senha, x.lancado_por, x.lancado_em
+                   FROM extra_declarado d
+                   LEFT JOIN emissoes_senha s ON s.id = d.emissao_id
+                   LEFT JOIN escala_extra x ON x.data = d.data AND x.cpf = d.cpf AND x.refeicao = d.refeicao
+                   WHERE d.data BETWEEN %s AND %s""" + (" AND d.departamento = %s" if departamento else "") +
+                """ ORDER BY d.declarado_em""", [data_ini, data_fim] + ([departamento] if departamento else []))
+    lista = [{'id': r[0], 'data': r[1], 'refeicao': r[2], 'refeicao_nome': REFEICAO_NOME.get(r[2], r[2]), 'nome': r[3],
+              'cpf': r[4], 'departamento': r[5] or '', 'escala': r[6] or '', 'declarado_em': r[7], 'totem': r[8] or '',
+              'senha': r[9], 'aprovado_por': r[10], 'aprovado_em': r[11], 'aprovada': bool(r[10])} for r in cur.fetchall()]
+    cur.close()
+    if situacao == 'sem_aprovacao':
+        lista = [x for x in lista if not x['aprovada']]
+    elif situacao == 'aprovadas':
+        lista = [x for x in lista if x['aprovada']]
+    custos = {}
+    for x in lista:
+        if x['data'] not in custos:
+            custos[x['data']] = get_custos_na_data(x['data'])
+        x['custo'] = float(custos[x['data']].get(x['refeicao'], {}).get('custo_unitario', 0) or 0)
+
+    def agrupa(chave, rotulo=None):
+        d = OrderedDict()
+        for x in lista:
+            a = d.setdefault(chave(x), {'nome': rotulo(x) if rotulo else chave(x), 'qtd': 0, 'sem': 0, 'custo': 0.0,
+                                        'dias': set()})
+            a['qtd'] += 1
+            a['sem'] += not x['aprovada']
+            a['custo'] += x['custo']
+            a['dias'].add(x['data'])
+        for a in d.values():
+            a['aprovadas'] = a['qtd'] - a['sem']
+            a['n_dias'] = len(a.pop('dias'))
+        return d
+
+    ordena = lambda d: sorted(d.values(), key=lambda a: (-a['sem'], -a['qtd'], str(a['nome'])))
+    ordem_ref = {k: i for i, (k, _, _) in enumerate(REFEICOES_COLAB)}
+    por_ref = agrupa(lambda x: x['refeicao'], lambda x: x['refeicao_nome'])
+    tot = {'declaracoes': len(lista), 'sem': sum(not x['aprovada'] for x in lista),
+           'colaboradores': len({x['cpf'] for x in lista}), 'custo': sum(x['custo'] for x in lista),
+           'custo_sem': sum(x['custo'] for x in lista if not x['aprovada']),
+           'reincidentes': 0, 'dias': (data_fim - data_ini).days + 1}
+    tot['aprovadas'] = tot['declaracoes'] - tot['sem']
+    por_colab = ordena(agrupa(lambda x: x['cpf'], lambda x: x['nome']))
+    for a, x in ((a, next(y for y in lista if y['nome'] == a['nome'])) for a in por_colab):
+        a['departamento'] = x['departamento']
+        a['escala'] = x['escala']
+    tot['reincidentes'] = sum(1 for a in por_colab if a['sem'] >= 2)
+    return {'tot': tot, 'lista': lista, 'por_colaborador': por_colab,
+            'por_departamento': ordena(agrupa(lambda x: x['departamento'] or 'Sem departamento')),
+            'por_refeicao': [por_ref[k] for k in sorted(por_ref, key=lambda k: ordem_ref.get(k, 9))],
+            'por_dia': list(agrupa(lambda x: x['data']).values())}
+
+
+@app.route('/admin/relatorio/extra-declarado', methods=['GET', 'POST'])
+def relatorio_extra_declarado():
+    if 'usuario_id' not in session:
+        return redirect('/')
+    init_extra_declarado()
+    cur = mysql.connection.cursor()
+    cur.execute("SELECT DISTINCT departamento FROM extra_declarado WHERE departamento IS NOT NULL ORDER BY departamento")
+    deps = [r[0] for r in cur.fetchall()]
+    cur.close()
+    if request.method == 'POST':
+        data_ini = _parse_data(request.form.get('data_inicial'))
+        data_fim = _parse_data(request.form.get('data_final'))
+        if not data_ini or not data_fim or data_fim < data_ini:
+            flash("Informe um período válido (a data final não pode ser anterior à inicial).", "error")
+            return redirect(url_for('relatorio_extra_declarado'))
+        depto = request.form.get('departamento') or None
+        situacao = request.form.get('situacao', '')
+        formato = request.form.get('tipo_relatorio', 'pdf')
+        dados = _extra_declarado_dados(data_ini, data_fim, depto, situacao)
+        periodo = f"{data_ini.strftime('%d/%m/%Y')} até {data_fim.strftime('%d/%m/%Y')}"
+        agora = datetime.now().strftime('%d/%m/%Y %H:%M')
+        usuario = get_usuario_logado()
+        sit_txt = {'sem_aprovacao': 'Só sem aprovação do gestor', 'aprovadas': 'Só aprovadas depois'}.get(situacao, 'Todas')
+        tt = dados['tot']
+        logger.info(f"{usuario} emitiu o relatório de plantão extra declarado ({periodo}, {formato}): {tt['declaracoes']} declaração(ões).")
+        auditar(detalhes={'periodo': periodo, 'departamento': depto or 'Todos', 'situacao': sit_txt, 'formato': formato,
+                          'declaracoes': tt['declaracoes'], 'sem_aprovacao': tt['sem']})
+        nome_arq = f"plantao_extra_declarado_{data_ini.strftime('%Y%m%d')}_{data_fim.strftime('%Y%m%d')}"
+        if formato == 'excel':
+            import xlsxwriter
+            out = BytesIO()
+            wb = xlsxwriter.Workbook(out, {'in_memory': True})
+            F = lambda **k: wb.add_format({'font_name': 'Arial', 'font_size': 10, **k})
+            f_tit, f_sub, f_b = F(bold=True, font_size=13), F(font_color='#777777', font_size=9), F(bold=True)
+            f_th = F(bold=True, bg_color='#1e2d3a', font_color='#ffffff', border=1, align='center', text_wrap=True)
+            f_td, f_num = F(border=1), F(border=1, align='center')
+            f_val = F(border=1, num_format='R$ #,##0.00')
+            f_alerta = F(border=1, align='center', bold=True, font_color='#b42318')
+            f_data = F(border=1, num_format='dd/mm/yyyy', align='center')
+            f_dh = F(border=1, num_format='dd/mm/yyyy hh:mm', align='center')
+            ws = wb.add_worksheet('Resumo')
+            ws.write('A1', 'GTR – Plantão extra declarado no totem (sem fluxo do gestor)', f_tit)
+            ws.write('A2', get_instituicao(), f_sub)
+            ws.write('A4', 'Período:', f_b); ws.write('B4', periodo)
+            ws.write('A5', 'Departamento:', f_b); ws.write('B5', depto or 'Todos')
+            ws.write('A6', 'Situação:', f_b); ws.write('B6', sit_txt)
+            ws.write('A7', 'Gerado em:', f_b); ws.write('B7', f"{agora} por {usuario}")
+            for i, (rot, v, fm) in enumerate([
+                    ('Declarações de plantão extra', tt['declaracoes'], f_num), ('Sem aprovação do gestor', tt['sem'], f_alerta),
+                    ('Aprovadas depois pelo gestor', tt['aprovadas'], f_num), ('Colaboradores', tt['colaboradores'], f_num),
+                    ('Reincidentes (2+ sem aprovação)', tt['reincidentes'], f_alerta),
+                    ('Custo das refeições declaradas', tt['custo'], f_val), ('Custo sem aprovação', tt['custo_sem'], f_val)], start=9):
+                ws.write(i, 0, rot, f_td); ws.write(i, 1, v, fm)
+            ws.set_column(0, 0, 34); ws.set_column(1, 1, 22)
+            wc = wb.add_worksheet('Por colaborador')
+            wc.write_row(0, 0, ['Colaborador', 'Departamento', 'Escala', 'Declarações', 'Sem aprovação', 'Aprovadas depois', 'Dias', 'Custo'], f_th)
+            for i, a in enumerate(dados['por_colaborador'], start=1):
+                wc.write_row(i, 0, [a['nome'], a['departamento'], a['escala']], f_td)
+                wc.write(i, 3, a['qtd'], f_num); wc.write(i, 4, a['sem'], f_alerta if a['sem'] >= 2 else f_num)
+                wc.write(i, 5, a['aprovadas'], f_num); wc.write(i, 6, a['n_dias'], f_num); wc.write(i, 7, a['custo'], f_val)
+            wc.set_column(0, 0, 36); wc.set_column(1, 2, 26); wc.set_column(3, 7, 14)
+            for nome_aba, titulo, linhas, data in (('Por departamento', 'Departamento', dados['por_departamento'], False),
+                                                   ('Por refeição', 'Refeição', dados['por_refeicao'], False),
+                                                   ('Por dia', 'Data', dados['por_dia'], True)):
+                w = wb.add_worksheet(nome_aba)
+                w.write_row(0, 0, [titulo, 'Declarações', 'Sem aprovação', 'Aprovadas depois', 'Custo'], f_th)
+                for i, a in enumerate(linhas, start=1):
+                    if data:
+                        w.write_datetime(i, 0, datetime.combine(a['nome'], time(0, 0)), f_data)
+                    else:
+                        w.write(i, 0, str(a['nome']), f_td)
+                    w.write(i, 1, a['qtd'], f_num); w.write(i, 2, a['sem'], f_num); w.write(i, 3, a['aprovadas'], f_num)
+                    w.write(i, 4, a['custo'], f_val)
+                w.set_column(0, 0, 32); w.set_column(1, 4, 16)
+            wl = wb.add_worksheet('Declarações')
+            cab = ['Data', 'Declarado em', 'Colaborador', 'CPF', 'Departamento', 'Escala', 'Refeição', 'Senha', 'Totem',
+                   'Situação', 'Aprovado por', 'Aprovado em', 'Custo']
+            wl.write_row(0, 0, cab, f_th)
+            for i, x in enumerate(dados['lista'], start=1):
+                wl.write_datetime(i, 0, datetime.combine(x['data'], time(0, 0)), f_data)
+                wl.write_datetime(i, 1, x['declarado_em'], f_dh)
+                wl.write_row(i, 2, [x['nome'], x['cpf'], x['departamento'], x['escala'], x['refeicao_nome'],
+                                    f"{x['senha']:03d}" if x['senha'] else '', x['totem']], f_td)
+                wl.write(i, 9, 'Aprovada depois' if x['aprovada'] else 'SEM APROVAÇÃO', f_num if x['aprovada'] else f_alerta)
+                wl.write(i, 10, x['aprovado_por'] or '', f_td)
+                if x['aprovado_em']:
+                    wl.write_datetime(i, 11, x['aprovado_em'], f_dh)
+                else:
+                    wl.write(i, 11, '', f_td)
+                wl.write(i, 12, x['custo'], f_val)
+            wl.set_column(0, 1, 15); wl.set_column(2, 2, 34); wl.set_column(3, 3, 15); wl.set_column(4, 5, 24)
+            wl.set_column(6, 9, 15); wl.set_column(10, 11, 18); wl.set_column(12, 12, 12)
+            wl.autofilter(0, 0, max(len(dados['lista']), 1), len(cab) - 1)
+            wl.freeze_panes(1, 0)
+            wb.close()
+            out.seek(0)
+            return send_file(out, download_name=nome_arq + '.xlsx', as_attachment=True)
+        html = render_template('relatorio_extra_declarado.html', dados=dados, periodo=periodo, agora=agora,
+                               departamento=depto or 'Todos', situacao=sit_txt, nome_instituicao=get_instituicao(),
+                               aviso=EXTRA_DECLARADO_AVISO)
+        return send_file(BytesIO(gerar_pdf(html)), download_name=nome_arq + '.pdf', as_attachment=True)
+    hoje = date.today()
+    return render_template('menu_admin.html', modulo='relatorio_extra_declarado', module='relatorio_extra_declarado',
+                           usuario=get_usuario_logado(), deps=deps,
+                           ini_padrao=hoje.replace(day=1).isoformat(), fim_padrao=hoje.isoformat())
+
+
 # ─── DISPENSA: RELATÓRIO DE AVARIAS (refeição entregue que caiu/estragou → reposição cobrada) ─────
 
 _AVARIA_SITUACAO = {'entregue': 'Reposição entregue', 'nao_entregue': 'Reposição não entregue', 'pendente': 'Reposição pendente'}
@@ -6019,6 +6685,7 @@ MODULOS = [
     ('escalas',            'Escalas de trabalho',        'Cadastro',      ACOES,                                    'Direito a refeição por escala; aplicar em lote exige editar Colaboradores'),
     ('cardapio',           'Cardápio (semana e montagem)', 'Cardápio',    ACOES,                                    'Incluir/editar = montar e copiar cardápios'),
     ('cardapio_pratos',    'Catálogo de pratos',         'Cardápio',      ACOES,                                    ''),
+    ('escala_extra',       'Escala extra (plantão)',     'Refeitório',    ('ver', 'incluir', 'excluir'),            'Incluir = liberar refeição extra a colaborador de plantão · Excluir = desfazer liberação ainda não usada'),
     ('dispensa_pacientes', 'Pacientes do dia (cozinha)', 'Dispensa Refeição', ('ver',),                         'Ver = o que produzir (só leitura: quem autoriza as refeições é a nutrição, em Importar prescrições)'),
     ('dispensa_acompanhamento', 'Acompanhamento da entrega', 'Dispensa Refeição', ('ver',),                  'Ver, ao vivo, o que a dispenseira registra no totem'),
     ('dispensa_importar',  'Importar prescrições',       'Dispensa Refeição', ('ver', 'incluir'),              'Incluir = importar e AUTORIZAR as refeições (CSV/Salutem), ajustar refeições e acompanhante (nutrição)'),
@@ -6034,6 +6701,8 @@ MODULOS = [
     ('rel_cardapio',       'Emissões com cardápio',      'Relatórios',    ('ver',),                                 ''),
     ('rel_snd',            'Financeiro SND',             'Relatórios',    ('ver',),                                 ''),
     ('rel_dispensa',       'Financeiro Dispensa',        'Relatórios',    ('ver',),                                 ''),
+    ('rel_escala_extra',   'Escala extra',               'Relatórios',    ('ver',),                                 'Refeições extras de plantão: totais, colaboradores e quem aprovou'),
+    ('rel_extra_declarado', 'Plantão extra declarado no totem', 'Relatórios', ('ver',),                            'Quem declarou plantão extra no totem sem passar pelo fluxo do gestor'),
     ('rel_avarias',        'Avarias da dispensa',        'Relatórios',    ('ver',),                                 'Refeições que caíram/estragaram: reposições, custos e motivos'),
     ('rel_faturamento',    'Faturamento (consolidado)',  'Relatórios',    ('ver',),                                 'Colaboradores, visitantes, pacientes e acompanhantes'),
     ('cfg_localizacoes',   'Localizações',               'Parâmetros',    ACOES,                                    ''),
@@ -6057,7 +6726,7 @@ TIPOS_ACESSO_CHAVES = [t[0] for t in TIPOS_ACESSO]
 # Rotas públicas (sem login) ou que fazem a própria checagem
 ROTAS_PUBLICAS = {'login', 'logout', 'static', 'favicon', 'cardapio_publico',
                   'emissao_senha', 'emissao_senha_tablet', 'senha_colaborador', 'senha_visitante',
-                  'senha_colaborador_cardapio', 'usuario', 'inicio_perfil'}
+                  'senha_colaborador_cardapio', 'senha_extra_cancelar', 'usuario', 'inicio_perfil'}
 # Menu Configurações: uso exclusivo do Administrador. Ficam fora de ROTAS_PERMISSAO de propósito
 # (rota sem regra = só o perfil protegido) e não aparecem no editor de perfis.
 ROTAS_SO_ADMIN = {'config_identidade', 'config_seguranca', 'config_seguranca_desbloquear', 'config_seguranca_senha',
@@ -6138,6 +6807,10 @@ ROTAS_PERMISSAO = {
     'dispensa_identificar':   {'POST': ('dispensa_totem', 'ver')},
     'dispensa_relatorio':     _V('rel_dispensa'),
     'dispensa_avarias_relatorio': _V('rel_avarias'),
+    'relatorio_escala_extra': _V('rel_escala_extra'),
+    'relatorio_extra_declarado': _V('rel_extra_declarado'),
+    'escala_extra':           {'GET': ('escala_extra', 'ver'), 'POST': ('escala_extra', 'incluir')},
+    'escala_extra_excluir':   {'POST': ('escala_extra', 'excluir')},
     'relatorio_faturamento':  _V('rel_faturamento'),
     # Relatórios
     'relatorio_totalEmissao':      _V('rel_total_senhas'),
@@ -6158,13 +6831,13 @@ ROTAS_PERMISSAO = {
 
 # Ordem das telas para escolher a "página inicial" de quem não tem o dashboard
 _PAGINA_DO_MODULO = [
-    ('dashboard', 'admin'), ('dispensa_importar', 'dispensa_importar'), ('dispensa_pacientes', 'dispensa_pacientes'), ('dispensa_acompanhamento', 'dispensa_acompanhamento'),
+    ('dashboard', 'admin'), ('escala_extra', 'escala_extra'), ('dispensa_importar', 'dispensa_importar'), ('dispensa_pacientes', 'dispensa_pacientes'), ('dispensa_acompanhamento', 'dispensa_acompanhamento'),
     ('cardapio', 'cardapio_admin'), ('colaboradores', 'cadastro'), ('usuarios', 'cadastro_usuario'),
     ('perfis', 'perfis_lista'), ('departamentos', 'departamentos'), ('grupos', 'admin_grupos'), ('escalas', 'escalas'),
     ('cardapio_pratos', 'cardapio_pratos'), ('dispensa_tipos', 'dispensa_tipos'), ('dispensa_fechamento', 'dispensa_fechamento'),
     ('rel_total_senhas', 'relatorio_totalEmissao'), ('rel_lista_senhas', 'relatorio_emissaoDiaria'),
     ('rel_visitantes', 'relatorio_totalVisitantes'), ('rel_departamento', 'relatorio_totalDepartamento'),
-    ('rel_cardapio', 'relatorio_cardapio'), ('rel_snd', 'relatorio_snd'), ('rel_dispensa', 'dispensa_relatorio'), ('rel_avarias', 'dispensa_avarias_relatorio'), ('rel_faturamento', 'relatorio_faturamento'),
+    ('rel_cardapio', 'relatorio_cardapio'), ('rel_snd', 'relatorio_snd'), ('rel_dispensa', 'dispensa_relatorio'), ('rel_avarias', 'dispensa_avarias_relatorio'), ('rel_escala_extra', 'relatorio_escala_extra'), ('rel_extra_declarado', 'relatorio_extra_declarado'), ('rel_faturamento', 'relatorio_faturamento'),
     ('cfg_localizacoes', 'config_localizacoes'), ('cfg_emissao', 'config_emissao_senha'), ('cfg_custos', 'config_custos_refeicao'),
     ('cfg_turnos', 'config_turnos'), ('cfg_limite_visit', 'config_limite_visitantes'), ('dispensa_totem', 'dispensa_totem'),
 ]
@@ -6265,6 +6938,11 @@ def perfil_atual():
             except Exception as e:
                 logger.error(f"Erro ao carregar perfil: {e}")
     return g.perfil
+
+
+def _eh_admin():
+    p = perfil_atual()
+    return bool(p and p['ativo'] and p['protegido'])
 
 
 def pode(modulo, acao='ver'):
@@ -7243,9 +7921,15 @@ def senha_colaborador_cardapio():
                 flash("Sistema ocupado. Tente de novo em alguns segundos.", "error")
                 cur.close()
                 return redirect(url_for('senha_colaborador_cardapio', **extra))
-            recusa = checar_direito_refeicao(cur, cpf_db, escala_id, limite_diario, refeicao_por_horario())
+            ref_agora = refeicao_por_horario()
+            declarado = request.form.get('declarar_extra') == '1' and request.form.get('ciente') == '1' \
+                and bool(extra_pendente(cpf_db, ref_agora))
+            recusa = checar_direito_refeicao(cur, cpf_db, escala_id, limite_diario, ref_agora, declarado=declarado)
             if recusa:
-                flash(recusa, "error")
+                if g.get('sem_direito_escala') and not declarado:
+                    perguntar_extra(cur, cpf_db, nome, ref_agora, cardapio_id)
+                else:
+                    flash(recusa, "error")
                 cur.close()
                 return redirect(url_for('senha_colaborador_cardapio', **extra))
 
@@ -7260,9 +7944,11 @@ def senha_colaborador_cardapio():
                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
                 """, (nome, cpf_db, cargo, departamento, datetime.now(), novo_numero,
                       c_id, c_tipo, c_descricao))
+                emissao_id = cur.lastrowid
+                txt_extra = usar_escala_extra(cur, emissao_id) + registrar_extra_declarado(cur, emissao_id, cpf_db, nome, departamento)
                 mysql.connection.commit()
-                logger.info(f"{usuario_logado}: Senha Nº {novo_numero:03d} para CPF {cpf_db} — cardápio: {c_tipo}.")
-                flash(f"Senha Nº {novo_numero:03d} emitida! Refeição: {c_tipo}.", "success")
+                logger.info(f"{usuario_logado}: Senha Nº {novo_numero:03d} para CPF {cpf_db} — cardápio: {c_tipo}.{txt_extra}")
+                flash(f"Senha Nº {novo_numero:03d} emitida! Refeição: {c_tipo}.{txt_extra}", "success")
             except Exception as e:
                 mysql.connection.rollback()
                 logger.error(f"Erro ao emitir senha com cardápio: {e}")
@@ -7273,10 +7959,10 @@ def senha_colaborador_cardapio():
 
     if modo == 'tablet':
         return render_template('emissao_senha_tablet.html',
-                               tipo_senha='colaborador_cardapio',
+                               tipo_senha='colaborador_cardapio', extra_pendente=extra_pendente(), extra_aviso=EXTRA_DECLARADO_AVISO,
                                cardapios_hoje=cardapios_hoje)
     return render_template('emissao_senha.html',
-                           tipo_senha='colaborador_cardapio',
+                           tipo_senha='colaborador_cardapio', extra_pendente=extra_pendente(), extra_aviso=EXTRA_DECLARADO_AVISO,
                            cardapios_hoje=cardapios_hoje)
 
 
@@ -8271,7 +8957,7 @@ import hashlib
 AUDIT_RETENCAO_DIAS = 730
 AUDIT_POR_PAGINA = 50
 # alto volume e já registrados nas próprias tabelas (emissoes_senha) — não entram na auditoria
-AUDIT_IGNORAR = {'senha_colaborador', 'senha_visitante', 'senha_colaborador_cardapio', 'dispensa_ping', 'dispensa_identificar',
+AUDIT_IGNORAR = {'senha_colaborador', 'senha_visitante', 'senha_colaborador_cardapio', 'senha_extra_cancelar', 'dispensa_ping', 'dispensa_identificar',
                  'emissao_senha', 'emissao_senha_tablet', 'static'}
 AUDIT_ROTULOS = {
     'login': ('Acesso', 'Entrar no sistema'),
@@ -8326,6 +9012,10 @@ AUDIT_ROTULOS = {
     'dispensa_fechamento_reabrir': ('Dispensa Refeição', 'Reabrir período fechado'),
     'dispensa_relatorio': ('Relatórios', 'Gerar relatório financeiro da dispensa'),
     'dispensa_avarias_relatorio': ('Relatórios', 'Gerar relatório de avarias da dispensa'),
+    'relatorio_escala_extra': ('Relatórios', 'Gerar relatório de escala extra'),
+    'relatorio_extra_declarado': ('Relatórios', 'Gerar relatório de plantão extra declarado'),
+    'escala_extra': ('Refeitório', 'Liberar refeição extra (escala extra)'),
+    'escala_extra_excluir': ('Refeitório', 'Excluir liberação de refeição extra'),
     'relatorio_faturamento': ('Relatórios', 'Gerar relatório de faturamento'),
     'relatorio_totalEmissao': ('Relatórios', 'Gerar relatório: total de senhas'),
     'relatorio_emissaoDiaria': ('Relatórios', 'Gerar relatório: lista de senhas emitidas'),

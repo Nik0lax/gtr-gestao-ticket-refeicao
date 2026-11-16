@@ -66,6 +66,8 @@
     {% endif %}
   {% endwith %}
 
+  {% if extra_pendente %}{% with tablet = False %}{% include '_extra_declarado.html' %}{% endwith %}{% endif %}
+
   <!-- MAIN -->
   <main class="container">
 
