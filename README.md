@@ -299,19 +299,17 @@ As tabelas novas são criadas automaticamente pelo próprio GTR na primeira exec
 
 ## Atualização de uma unidade existente
 
-1. **Backup antes de tudo:** faça um `mysqldump` do banco e uma cópia de `static/uploads/`, `instance/` e dos certificados.
-2. **Atualize o código** (`git pull` ou cópia dos arquivos) e instale as dependências novas: `venv/bin/pip install -r requirements.txt` (entre elas `pypdf` e `weasyprint`, e as bibliotecas pango/harfbuzz do sistema).
-3. **Crie o `.env`** a partir do `.env.example`. A versão nova **não sobe sem ele**, porque a senha do banco saiu do código.
-4. **Reinicie o serviço.** As tabelas e colunas novas são criadas automaticamente, e os perfis antigos são convertidos com o mesmo acesso.
-5. **Converta o cardápio antigo** para o catálogo de pratos. Rode primeiro em simulação e depois aplique:
-   ```bash
-   venv/bin/python scripts/migrar_cardapio_catalogo.py            # simulação
-   venv/bin/python scripts/migrar_cardapio_catalogo.py --aplicar
-   ```
-6. **Depois da atualização:**
-   - todos os usuários precisam **entrar de novo** uma vez, porque a sessão foi trocada;
-   - senhas que não atendem à política são trocadas no próximo acesso;
-   - distribua as **escalas** dos colaboradores. Até lá, vale a regra antiga.
+O roteiro completo, nativo e Docker, está em **[ATUALIZACAO.md](ATUALIZACAO.md)**: levantamento, backup, ensaio com cópia do banco, troca, conferência e como voltar.
+
+Em resumo:
+
+1. **Backup** do banco (`mysqldump`) e das fotos do cardápio. No Docker antigo, as fotos ficam **dentro do container**: copie com `docker cp` antes de reconstruir.
+2. **Código novo** numa pasta nova (nativa) ou na **mesma pasta** (Docker, para usar o mesmo volume do banco), `.env` preenchido com a **senha atual** do banco.
+3. **Verificar** sem alterar nada: `venv/bin/python scripts/atualizar_banco.py --verificar`. Confere Python 3.10+, bibliotecas, MariaDB 10.3+, permissões e se o banco é o certo.
+4. **Atualizar o banco** de uma vez: `venv/bin/python scripts/atualizar_banco.py`. Cria as tabelas novas, confere que nenhuma tabela perdeu linhas e registra a versão em `gtr_versao`. Pode rodar de novo sem problema.
+5. **Cardápio:** `venv/bin/python scripts/migrar_cardapio_catalogo.py`, primeiro em simulação e depois com `--aplicar`.
+6. **Conferir as telas:** `venv/bin/python scripts/conferir_telas.py` abre todas as telas como Administrador e aponta as que dão erro.
+7. **Depois:** todos entram de novo uma vez; senhas fora da política são trocadas no próximo acesso; distribua as escalas (até lá vale a regra antiga).
 
 ---
 
@@ -323,7 +321,7 @@ backup_gtr.py              backup e restauração (processo separado, sem mysqld
 salutem_gtr.py             cliente da API da Salutem (biblioteca padrão, HTTPS verificado)
 log_config.py              log da aplicação (logs/gtr.log)
 schema.sql                 estrutura inicial do banco (Docker)
-scripts/                   migrações pontuais (cardápio → catálogo)
+scripts/                   atualização de unidade (atualizar_banco, conferir_telas) e migração do cardápio
 templates/                 telas (menu_admin.html = painel), totens e relatórios em PDF
 static/                    CSS, JS, sons e imagens
 .env.example               modelo de configuração da unidade
